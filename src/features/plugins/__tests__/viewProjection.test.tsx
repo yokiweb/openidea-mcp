@@ -59,6 +59,12 @@ it("does not activate inactive plugins for declarations or hidden and unselected
   expect(useContributions.getState().toolWindows.has(groupId)).toBe(false);
 });
 
+it("不为设置视图注册工具窗口或服务提供程序", () => {
+  syncUiContributions([view("manager", { location: "settings", group: null })], plugins);
+  expect(useContributions.getState().toolWindows.has("plugin.spring.manager")).toBe(false);
+  expect(useServiceProviders.getState().providers.has("plugin.spring.manager")).toBe(false);
+});
+
 it("keeps declaration order when a single view changes", () => {
   const items = [view("routes"), view("beans")];
   syncUiContributions(items, plugins);

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentType } from "react";
+import type { PluginEvent } from "@/bindings";
 import { SettingsFormContext, useSettingsPages } from "@/workbench/contributions";
 import { useSettingsFormFor } from "@/features/settings/components/context";
 import {
@@ -13,6 +14,8 @@ import {
 import { useProject } from "@/platform/project";
 import { createMemoryPluginsBackend, setPluginsBackend } from "../backend";
 import { projectSettings, type SettingsDecl } from "../settings";
+import { activateSettingsPages } from "../settingsPages";
+import { FRAME_TAG } from "../views/frame";
 
 const profile = {
   key: "profiles",
@@ -189,6 +192,87 @@ it("lists the plugin's declared secrets on its settings page", async () => {
   render(<Harness page="llm" />);
   expect(screen.getByRole("heading", { name: "Secrets" })).toBeInTheDocument();
   expect(await screen.findByLabelText("Value of API key")).toBeInTheDocument();
+});
+
+it("在独立设置窗口嵌入沙盒视图，并双向转发消息", async () => {
+  let emit!: (event: PluginEvent) => void;
+  const pluginId = "example.helper";
+  const view = "model-manager";
+  const renderView = vi.fn(async () => ({
+    toolbar: [],
+    body: { kind: "html" as const, value: "<p>Model manager</p>" },
+    status: null,
+  }));
+  const viewEvent = vi.fn(async () => emit({ type: "viewMessage", pluginId, view, message: "updated" }));
+  setPluginsBackend({
+    ...createMemoryPluginsBackend([]),
+    list: async () => ({
+      plugins: [{ id: pluginId, name: "Helper", status: "active" } as never],
+      activeTheme: null,
+      ui: [
+        {
+          pluginId,
+          point: "settings",
+          key: "settings",
+          decl: { ...declaration, pages: declaration.pages!.map((p) => (p.id === "llm" ? { ...p, view } : p)) },
+        },
+      ],
+    }),
+    onEvent: (listener) => {
+      emit = listener;
+      return () => {};
+    },
+    renderView,
+    viewEvent,
+  });
+  dispose();
+  dispose = activateSettingsPages();
+  await waitFor(() => expect(useSettingsPages.getState().pages.has("plugins.example-helper.settings:llm")).toBe(true));
+  render(<Harness page="llm" />);
+  const frame = (await screen.findByTitle(view)) as HTMLIFrameElement;
+  expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  expect(frame.getAttribute("srcdoc")).toContain("Model manager");
+  expect(screen.queryByRole("table", { name: "Model profiles" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Test" })).not.toBeInTheDocument();
+  const post = vi.spyOn(frame.contentWindow!, "postMessage");
+  const fromFrame = (data: object) =>
+    window.dispatchEvent(
+      new MessageEvent("message", { source: frame.contentWindow, data: { tag: FRAME_TAG, ...data } }),
+    );
+  await waitFor(() => {
+    fromFrame({ ready: true });
+    expect(post).toHaveBeenCalledWith({ tag: FRAME_TAG, document: expect.stringContaining("Model manager") }, "*");
+  });
+  fromFrame({ text: "opened" });
+  await waitFor(() => {
+    expect(viewEvent).toHaveBeenCalledWith(pluginId, view, { kind: "message", text: "opened" }, null);
+    expect(post).toHaveBeenCalledWith({ tag: FRAME_TAG, text: "updated" }, "*");
+  });
+  act(() => emit({ type: "viewChanged", pluginId, view }));
+  await waitFor(() => expect(renderView).toHaveBeenCalledTimes(2));
+});
+
+it("按插件设置隐藏自动生成的密钥字段，但保留普通设置", async () => {
+  setPluginsBackend({
+    ...createMemoryPluginsBackend([]),
+    list: async () => ({
+      plugins: [{ id: "example.helper" } as never],
+      activeTheme: null,
+      ui: [
+        { pluginId: "example.helper", point: "secrets", key: "api-key", decl: { name: "api-key", label: "API key" } },
+      ],
+    }),
+  });
+  const { refreshPlugins } = await import("../store");
+  await refreshPlugins();
+  dispose();
+  dispose = projectSettings("example.helper", { ...declaration, showSecrets: false });
+  const view = render(<Harness page="templates" />);
+  expect(screen.getByRole("table", { name: "Allowed types" })).toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "Secrets" })).not.toBeInTheDocument();
+  view.rerender(<Harness page="defaults" />);
+  expect(screen.getByRole("checkbox", { name: "Enabled" })).toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "Secrets" })).not.toBeInTheDocument();
 });
 
 it("preserves the legacy single-schema page", () => {

@@ -17,6 +17,7 @@ import { refreshRunTargets, startRunTargets } from "./runTargets";
 import { projectSettings, type SettingsDecl } from "./settings";
 import { refreshPlugins, SETTINGS_PAGE_ID, usePlugins } from "./store";
 import { syncPluginProjection, trackPluginTheme } from "./themeRuntime";
+import { bumpView, deliverViewMessage } from "./views/viewStore";
 
 export function registerPluginsPage(): () => void {
   return registerSettingsPage({
@@ -96,6 +97,12 @@ function followSettingsPluginChanges(): () => void {
         break;
       case "languagesChanged":
         languageListChanged();
+        break;
+      case "viewChanged":
+        bumpView(e.pluginId, e.view);
+        break;
+      case "viewMessage":
+        deliverViewMessage(e.pluginId, e.view, e.message);
         break;
       default:
         break;

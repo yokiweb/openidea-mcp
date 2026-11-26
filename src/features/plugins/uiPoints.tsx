@@ -288,7 +288,7 @@ interface ViewDecl {
   id: string;
   title: string;
   icon?: string | null;
-  location: ToolWindowAnchor | "services";
+  location: ToolWindowAnchor | "services" | "settings";
   detail?: boolean;
   header?: "default" | "none" | null;
   web?: string;
@@ -364,7 +364,8 @@ function projectFileIcon(pluginId: string, decl: FileIconDecl): () => void {
   };
 }
 
-function projectView(pluginId: string, decl: ViewDecl, index: number): () => void {
+function projectView(pluginId: string, decl: ViewDecl, index: number): (() => void) | undefined {
+  if (decl.location === "settings") return;
   const initialIcon = decl.icon?.endsWith(".svg") ? "plugin" : (decl.icon ?? "plugin");
   let disposed = false;
   let unregisterIcon = () => {};

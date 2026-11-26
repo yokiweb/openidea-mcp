@@ -1,7 +1,7 @@
 /** IDE-rendered plugin settings; every control edits the dialog's staged form. */
 import { useMemo, useRef, useState } from "react";
 import { tx } from "@/platform/i18n";
-import { Button, Checkbox, IconButton, Input, Select, T } from "@/ui";
+import { Button, Checkbox, IconButton, Input, lazyComponent, Select, T } from "@/ui";
 import { registerSettingsPages, useSettingsForm } from "@/workbench/contributions";
 import { pluginsBackend } from "./backend";
 import { localizeContributions, usePluginCatalogs } from "./pluginText";
@@ -33,11 +33,13 @@ interface SettingsPage {
   title: string;
   properties: SettingSchema[];
   actions?: SettingsAction[];
+  view?: string;
 }
 export interface SettingsDecl {
   title: string;
   properties: SettingSchema[];
   pages?: SettingsPage[];
+  showSecrets?: boolean;
 }
 type PluginSettings = Record<string, Record<string, unknown>>;
 
@@ -293,7 +295,7 @@ function PageAction({ pluginId, action }: { pluginId: string; action: SettingsAc
   );
 }
 
-function settingsPage(pluginId: string, page: Pick<SettingsPage, "properties" | "actions">) {
+function settingsPage(pluginId: string, page: Pick<SettingsPage, "properties" | "actions">, showSecrets: boolean) {
   return function PluginSettingsPage() {
     const groups = new Map<string, SettingSchema[]>();
     for (const s of page.properties) {
@@ -326,7 +328,7 @@ function settingsPage(pluginId: string, page: Pick<SettingsPage, "properties" | 
             </div>
           </>
         )}
-        <PluginSecrets pluginId={pluginId} />
+        {showSecrets && <PluginSecrets pluginId={pluginId} />}
       </div>
     );
   };
@@ -369,23 +371,32 @@ function PluginSecrets({ pluginId }: { pluginId: string }) {
   );
 }
 
+const SettingsView = lazyComponent(() => import("./views/PluginView").then((m) => m.PluginView));
+
 export function projectSettings(pluginId: string, decl: SettingsDecl): () => void {
   const id = pluginSettingsPageId(pluginId);
   const pages = decl.pages ?? [];
+  const showSecrets = decl.showSecrets !== false;
   return registerSettingsPages([
     {
       id,
       title: decl.title,
       projectScope: true,
       keywords: ["plugin", pluginId, ...keywords(decl)],
-      component: pages.length ? undefined : settingsPage(pluginId, decl),
+      component: pages.length ? undefined : settingsPage(pluginId, decl, showSecrets),
     },
-    ...pages.map((p) => ({
-      id: `${id}.settings:${p.id}`,
-      title: p.title,
-      projectScope: true,
-      keywords: [pluginId, decl.title, ...keywords(p)],
-      component: settingsPage(pluginId, p),
-    })),
+    ...pages.map((p) => {
+      const view = p.view;
+      return {
+        id: `${id}.settings:${p.id}`,
+        title: p.title,
+        projectScope: !view,
+        bleed: !!view,
+        keywords: [pluginId, decl.title, ...keywords(p)],
+        component: view
+          ? () => <SettingsView pluginId={pluginId} view={view} label={p.title} />
+          : settingsPage(pluginId, p, showSecrets),
+      };
+    }),
   ]);
 }

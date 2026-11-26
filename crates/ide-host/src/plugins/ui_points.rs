@@ -335,6 +335,13 @@ struct SettingsDecl {
     schema: Option<PathBuf>,
     #[serde(default)]
     pages: Vec<SettingsPage>,
+    /// 是否在插件的设置页附加清单声明的密钥字段。
+    #[serde(rename = "showSecrets", default = "default_show_secrets")]
+    show_secrets: bool,
+}
+
+fn default_show_secrets() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +350,8 @@ struct SettingsPage {
     id: String,
     title: String,
     schema: PathBuf,
+    #[serde(default)]
+    view: Option<String>,
     #[serde(default)]
     actions: Vec<SettingsAction>,
 }
@@ -594,17 +603,32 @@ pub(super) fn settings(pkg: &Package, decl: toml::Value) -> Result<UiDecl, Strin
                 declared_command(pkg, SETTINGS, &a.command)?;
             }
             let fields = load(&p.schema)?;
+            if let Some(view) = &p.view {
+                let Some(decl) = declared_view(pkg, view) else {
+                    return Err(format!("settings: view {view:?} is not declared under [[contributes.views]]"));
+                };
+                if decl.get("location").and_then(toml::Value::as_str) != Some("settings") {
+                    return Err(format!("settings: view {view:?} must use `location = \"settings\"`"));
+                }
+                if decl.get("web").is_some() {
+                    return Err(format!("settings: view {view:?} must be rendered by plugin code (no `web`)"));
+                }
+            }
             properties.extend(fields.clone());
-            pages.push(serde_json::json!({
+            let mut page = serde_json::json!({
                 "id": p.id, "title": p.title, "properties": fields, "actions": p.actions,
-            }));
+            });
+            if let Some(view) = p.view {
+                page["view"] = Value::String(view);
+            }
+            pages.push(page);
         }
     }
     let mut decl = UiDecl::new(
         "settings",
         title.clone(),
         serde_json::json!({
-            "title": title, "properties": properties, "pages": pages,
+            "title": title, "properties": properties, "pages": pages, "showSecrets": d.show_secrets,
         }),
     );
     decl.files = files;
@@ -668,8 +692,11 @@ pub(super) fn view(pkg: &Package, decl: toml::Value) -> Result<UiDecl, String> {
     }
 
     let files = web_or_code(pkg, d.web.as_deref(), &format!("view {:?}", d.id))?;
-    if !["left", "right", "bottom", SERVICES_LOCATION].contains(&d.location.as_str()) {
-        return Err(format!("view {:?}: `location` is left, right, bottom or services", d.id));
+    if !["left", "right", "bottom", SERVICES_LOCATION, "settings"].contains(&d.location.as_str()) {
+        return Err(format!("view {:?}: `location` is left, right, bottom, services or settings", d.id));
+    }
+    if d.location == "settings" && d.web.is_some() {
+        return Err(format!("view {:?}: a settings view is rendered by the plugin's code (no `web`)", d.id));
     }
     if d.location == SERVICES_LOCATION {
         pkg.manifest.needs_api(&format!("view {:?}: `location = \"services\"`", d.id), 3)?;
@@ -1289,6 +1316,38 @@ mod tests {
                 let decl = manifest.declarations(SETTINGS).into_iter().next().unwrap();
                 assert_eq!(settings(&Package::new(manifest, dir.path().to_path_buf()), decl).is_ok(), valid);
             }
+        }
+    }
+
+    #[test]
+    fn settings_views_keep_the_schema_and_validate_the_view_reference() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide-plugin/tests/fixtures/settings-pages");
+        let source = std::fs::read_to_string(root.join("plugin.toml")).unwrap();
+        let source = source.replace("[contributes.settings]", "[contributes.settings]\nshowSecrets = false");
+        let source = source.replace("schema = \"llm.json\"", "schema = \"llm.json\"\nview = \"model-manager\"");
+        let source =
+            format!("{source}\n[[contributes.views]]\nid = 'model-manager'\ntitle = 'Models'\nlocation = 'settings'\n");
+        let package = |source: &str| Package::new(ide_extension::Manifest::parse(source).unwrap(), root.clone());
+        let check = |source: &str| {
+            let pkg = package(source);
+            settings(&pkg, pkg.manifest.declarations(SETTINGS).remove(0))
+        };
+        let valid = check(&source).unwrap();
+        assert_eq!(valid.json["showSecrets"], false);
+        let llm = valid.json["pages"].as_array().unwrap().iter().find(|p| p["id"] == "llm").unwrap();
+        assert_eq!(llm["view"], "model-manager");
+        assert_eq!(llm["properties"][0]["key"], "profiles");
+        assert_eq!(valid.json["properties"].as_array().unwrap().len(), 3);
+        let pkg = package(&source);
+        let declared = view(&pkg, pkg.manifest.declarations(VIEWS).remove(0)).unwrap();
+        assert_eq!(declared.json["location"], "settings");
+        assert_eq!(check(&source.replace("showSecrets = false", "")).unwrap().json["showSecrets"], true);
+        for invalid in [
+            source.replace("view = \"model-manager\"", "view = \"missing\""),
+            source.replace("location = 'settings'", "location = 'bottom'"),
+            source.replace("schema = \"llm.json\"", ""),
+        ] {
+            assert!(check(&invalid).is_err(), "{invalid}");
         }
     }
 
