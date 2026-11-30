@@ -15,6 +15,9 @@ import {
   installServerWarningPrompts,
   promptInstall,
 } from "./missing";
+import { installCssModulesHint } from "./cssModules";
+import { installXcodeBspHint } from "./xcodeBsp";
+import { installStyledTemplatesHint } from "./styledTemplates";
 import { activateSettingsPages } from "./settingsPages";
 import { installTool, refreshTools, SETTINGS_PAGE_ID, toolByName, useTools } from "./store";
 
@@ -69,13 +72,20 @@ export function activate(): () => void {
               return;
             }
           }
-          await executeAction("file.settings", SETTINGS_PAGE_ID);
+          // Opened on that tool, where its manual install hint is.
+          await executeAction(
+            "file.settings",
+            typeof arg === "string" ? `${SETTINGS_PAGE_ID}#${arg}` : SETTINGS_PAGE_ID,
+          );
         },
       },
     ]),
     installMissingServerPrompts(),
     installServerReadyExpiry(),
     installServerWarningPrompts(),
+    installCssModulesHint(),
+    installXcodeBspHint(),
+    installStyledTemplatesHint(),
     installExpiredServerPrompts(),
     registerJdkActions(),
     installJdkPrompts(),

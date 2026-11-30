@@ -122,6 +122,32 @@ fn output_streams_and_exit_code() {
 }
 
 #[test]
+fn test_reports_belong_to_the_completed_run_and_project() {
+    let h = harness();
+    let dir = h.root.path().join("module/target/surefire-reports");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("TEST-old.xml"), r#"<testcase classname="Old" name="old"/>"#).unwrap();
+    let mut config = cfg(
+        "t:reports",
+        "/bin/sh",
+        &["-c", r#"printf '%s' '<testcase classname="New" name="fresh"/>' > target/surefire-reports/TEST-fresh.xml"#],
+    );
+    config.cwd = Some(PathBuf::from("module").into());
+    let options = StartOptions { capture_junit_reports: true, ..Default::default() };
+    let id = h.pm.start(h.root.path(), &config, &options, h.sink.clone(), Box::new(|_| {})).unwrap().id;
+    assert_eq!(wait_exit(&h, id, Duration::from_secs(10)), Some(0));
+    let since = std::time::SystemTime::UNIX_EPOCH;
+    let reports = h.pm.test_reports(id, h.root.path(), since);
+    assert_eq!(reports.into_iter().map(|r| r.name).collect::<Vec<_>>(), ["fresh"]);
+    assert!(h.pm.test_reports(id, &h.root.path().join("another-project"), since).is_empty());
+
+    let rerun = h.pm.start(h.root.path(), &config, &options, h.sink.clone(), Box::new(|_| {})).unwrap().id;
+    assert_ne!(id, rerun);
+    assert_eq!(wait_exit(&h, rerun, Duration::from_secs(10)), Some(0));
+    assert!(h.pm.test_reports(id, h.root.path(), since).is_empty(), "a replaced run can't read the new run's reports");
+}
+
+#[test]
 fn shell_command_string_and_env_and_cwd() {
     let h = harness();
     std::fs::create_dir(h.root.path().join("sub")).unwrap();
@@ -723,7 +749,7 @@ fn cmake_configure_discovers_builds_and_runs_a_multifile_target() {
 #[test]
 fn go_build_runs_with_separate_arguments_environment_and_working_directory() {
     let h = harness();
-    let Some(go) = ide_run::which::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
+    let Some(go) = ide_core::process::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
         eprintln!("skipped: no Go toolchain");
         return;
     };
@@ -765,7 +791,7 @@ fn go_build_runs_with_separate_arguments_environment_and_working_directory() {
 #[test]
 fn go_build_only_supports_multiple_packages_and_explicit_output() {
     let h = harness();
-    let Some(go) = ide_run::which::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
+    let Some(go) = ide_core::process::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
         return;
     };
     std::fs::write(h.root.path().join("go.mod"), "module example.com/buildall\ngo 1.22\n").unwrap();
@@ -809,7 +835,7 @@ fn go_build_only_supports_multiple_packages_and_explicit_output() {
 #[test]
 fn go_file_tests_use_build_selected_sources_and_only_the_selected_test_file() {
     let h = harness();
-    let Some(go) = ide_run::which::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
+    let Some(go) = ide_core::process::find_executable("go", &std::env::var_os("PATH").unwrap_or_default()) else {
         eprintln!("skipped: no Go toolchain");
         return;
     };

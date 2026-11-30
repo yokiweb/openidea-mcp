@@ -21,23 +21,29 @@ import {
   type TreeHandle,
 } from "@/ui";
 import { maybeEditorService, type EditorInput } from "@/workbench/contributions";
+import { useToolWindowLayout } from "@/workbench/toolwindows/store";
 import clsx from "clsx";
 import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { DIFF_KIND, diffInput, vcsDiffInFront } from "../diffInput";
+import { DIFF_KIND, diffInput } from "../diffInput";
+import { useDiffSource } from "../diffSource";
 import { buildFileTree, dirKeys, type FileTreeNode } from "../fileTree";
 import styles from "../GitLog.module.css";
 import {
   canApplySelectedChanges,
+  canOpenRepositoryVersion,
   absolutePath,
+  changesArg,
+  changesDiffData,
   filesUnder,
   flatFileNodes,
   showChangesDiff,
@@ -72,6 +78,11 @@ function fileNodeAt<F>(nodes: readonly FileTreeNode<F>[], key: string): FileTree
     }
   }
   return null;
+}
+
+/** `nodes` with `prefix` on every key: the same file under two parents of a merge stays two rows. */
+function keyPrefixed<F>(nodes: readonly FileTreeNode<F>[], prefix: string): FileTreeNode<F>[] {
+  return nodes.map((n) => ({ ...n, key: `${prefix}${n.key}`, children: keyPrefixed(n.children, prefix) }));
 }
 
 /**
@@ -137,25 +148,28 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
       const c = chosen[0]!;
       if (c.parents.length > 1) {
         const groups = await Promise.all(
-          c.parents.map(async (id, index) => {
+          c.parents.map(async (id) => {
             const files = await call(commands.vcsDiffRevisions(commitRoot ?? currentRepo(), id, c.id));
-            return toLogChanges(files, { ...c, parents: [id] }, commitRoot, readOnly).map((f) => ({
-              ...f,
-              group: `${tx("Parent")} ${index + 1}: ${id.slice(0, 8)}`,
-            }));
+            return toLogChanges(files, { ...c, parents: [id] }, commitRoot, readOnly);
           }),
         );
-        if (fromParents) return parentIndex < 0 ? groups.flat() : (groups[parentIndex] ?? []);
         // A merge's combined changes are files changed against every parent.
-        return groups[0]!
+        const merged = groups[0]!
           .filter((f) => groups.every((group) => group.some((x) => x.path === f.path)))
           .map((f) => ({
             ...f,
-            group: undefined,
             mergeParents: c.parents
               .slice(0, 2)
               .map((rev, i) => ({ rev, path: groups[i]!.find((x) => x.path === f.path)?.oldPath ?? f.path })),
           }));
+        if (!fromParents) return merged;
+        // IDEA's Show Changes to Parents: the merge's own changes, then "Changes to <parent>" for each parent.
+        return [
+          ...merged,
+          ...groups.flatMap((files, index) =>
+            parentIndex < 0 || parentIndex === index ? files.map((f) => ({ ...f, group: c.parents[index]! })) : [],
+          ),
+        ];
       }
       const files = await call(commands.vcsCommitFiles(commitRoot ?? currentRepo(), c.id));
       return toLogChanges(files, c, commitRoot, readOnly);
@@ -202,40 +216,61 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
   }, [changes, showLineStats]);
   const multipleRoots = new Set(chosen.map(commitRepo)).size > 1;
   const changeTreePath = useCallback(
-    (f: LogChange) => `${multipleRoots ? `${repoName(f.repo ?? "")}/` : ""}${f.group ? `${f.group}/` : ""}${f.path}`,
+    (f: LogChange) => `${multipleRoots ? `${repoName(f.repo ?? "")}/` : ""}${f.path}`,
     [multipleRoots],
   );
-  const tree = useMemo(
-    () => (groupByDirectory ? buildFileTree(changes, changeTreePath) : flatFileNodes(changes, changeTreePath)),
-    [changes, groupByDirectory, changeTreePath],
-  );
+  const tree = useMemo(() => {
+    const build = (files: readonly LogChange[]) =>
+      groupByDirectory ? buildFileTree(files, changeTreePath) : flatFileNodes(files, changeTreePath);
+    const parents = [...new Set(changes.flatMap((f) => (f.group ? [f.group] : [])))];
+    if (!parents.length) return build(changes);
+    // A merge with Show Changes to Parents (IDEA): its own changes, then a node per parent.
+    const own = changes.filter((f) => !f.group);
+    const ownNodes: FileTreeNode<LogChange>[] = own.length
+      ? build(own)
+      : [{ key: "merge:none", name: tx("No merge conflicts"), file: null, children: [], count: 0 }];
+    return [
+      ...ownNodes,
+      ...parents.map((id): FileTreeNode<LogChange> => {
+        const children = keyPrefixed(build(changes.filter((f) => f.group === id)), `parent:${id}:`);
+        const summary = commit && commits.find((p) => p.id === id && commitRepo(p) === commitRoot)?.summary;
+        const parent = summary ? `${id.slice(0, 8)} ${summary}` : id.slice(0, 8);
+        return {
+          key: `parent:${id}`,
+          name: tx`Changes to ${parent}`,
+          file: null,
+          children,
+          count: children.reduce((n, c) => n + c.count, 0),
+        };
+      }),
+    ];
+  }, [changes, groupByDirectory, changeTreePath, commits, commit, commitRoot]);
   const allDirs = useMemo(() => dirKeys(tree), [tree]);
   const ordered = useMemo(() => filesUnder(tree), [tree]);
   const chosenChanges = useMemo(() => filesUnder(tree, selectedKeys), [tree, selectedKeys]);
 
-  // Show Diff Preview: a single selected file follows into the editor's preview tab.
+  // Selection updates an open preview. Double-click, Enter and Show Diff open it.
   const previewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => {
-    if (!active) clearTimeout(previewTimer.current);
-    return () => clearTimeout(previewTimer.current);
-  }, [active]);
+  useEffect(() => () => clearTimeout(previewTimer.current), [active, diffLocation, ordered, preview]);
   const previewSelection = (sel: ReadonlySet<string>) => {
     clearTimeout(previewTimer.current);
-    if (syncingDiff.current || sel.size !== 1) return;
-    // While the editor shows one of this pane's diffs, the selection walks it along (a click or
-    // arrow key), as in the Commit window.
-    const shown = maybeEditorService()?.activeInput?.();
-    const following = shown?.kind === DIFF_KIND && ordered.some((c) => diffInput(c.diff).key === shown.key);
-    if (!following && (!logOptions().diffPreview || logOptions().diffLocation !== "editor" || vcsDiffInFront())) return;
+    if (!active || !preview || diffLocation !== "editor" || syncingDiff.current || sel.size !== 1) return;
+    const editor = maybeEditorService();
+    const shown = editor?.activeInput?.({ previewOnly: true });
+    if (shown?.kind !== DIFF_KIND || !ordered.some((c) => diffInput(c.diff).key === shown.key)) return;
     const file = fileNodeAt(tree, [...sel][0]!)?.file;
-    // A preview that cannot open (no editor yet, the file went away) is just skipped.
-    if (file)
-      previewTimer.current = setTimeout(() => void showChangesDiff([file], true).catch(() => undefined), PREVIEW_DELAY);
+    if (!file || diffInput(file.diff).key === shown.key) return;
+    previewTimer.current = setTimeout(() => {
+      if (!useToolWindowLayout.getState().maximized && editor?.activeInput?.({ previewOnly: true })?.key === shown.key)
+        void showChangesDiff([file], true, ordered).catch(() => undefined);
+    }, PREVIEW_DELAY);
   };
 
   // Follow only this pane's exact diff (path AND revisions); another commit or
   // Compare with Local must not move its selection. Never take focus from F7.
+  const isOnlySelected = useEffectEvent((key: string) => selectedKeys.size === 1 && selectedKeys.has(key));
   useEffect(() => {
+    if (!active) return;
     const editor = maybeEditorService();
     const followDiff = (input: EditorInput | null) => {
       if (input?.kind !== DIFF_KIND) return;
@@ -243,16 +278,19 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
       if (!change) return;
       clearTimeout(previewTimer.current);
       const rel = changeTreePath(change);
+      const key = `f:${rel}`;
+      // The tree already selected this row. Revealing it would scroll it to the center.
+      if (isOnlySelected(key)) return;
       setExpanded((current) => {
         const next = new Set(current ?? allDirs);
         for (const key of allDirs) if (rel.startsWith(key.slice(2) + "/")) next.add(key);
         return next;
       });
-      setDiffToReveal({ key: `f:${rel}` });
+      setDiffToReveal({ key });
     };
     followDiff(editor?.activeInput?.() ?? null);
     return editor?.onActiveInputChange?.(followDiff);
-  }, [ordered, allDirs, changeTreePath]);
+  }, [active, ordered, allDirs, changeTreePath]);
 
   // Tree.reveal needs the expanded rows to have rendered. Suppress the reverse
   // preview update so it cannot reopen the diff and lose its requested chunk.
@@ -275,6 +313,12 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
     [scope],
   );
   useEffect(() => () => setContext("vcsLogChangesFocus", false), []);
+  // Show Diff in New Window (and Show Diff, whatever key runs it) diffs the selected changes.
+  const filesPane = useRef<HTMLDivElement>(null);
+  useDiffSource(filesPane, {
+    diff: () => changesDiffData(changesArg(undefined)),
+    show: () => void executeAction("vcs.log.changes.showDiff"),
+  });
 
   if (!commit)
     return (
@@ -352,6 +396,7 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
         minSize={fileHistory ? "25%" : "60px"}
       >
         <div
+          ref={filesPane}
           className={styles.filesPane}
           onFocusCapture={() => setContext("vcsLogChangesFocus", true)}
           onBlurCapture={(e) => {
@@ -404,6 +449,14 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
             {lineTotals && <LineStats added={lineTotals.added} removed={lineTotals.removed} />}
             <span className={styles.grow} />
             <IconButton
+              icon="maximize"
+              title="Maximize Commit Message"
+              size="small"
+              action="vcs.log.maximizeCommitMessage"
+              actionArg={chosen}
+              disabled={!chosen.length}
+            />
+            <IconButton
               icon="expand-all"
               title="Expand All"
               size="small"
@@ -440,7 +493,10 @@ export function CommitDetails({ commits, fileHistory = false }: { commits: Commi
                 previewSelection(sel);
               }}
               renderNode={(n) => <ChangedFileRow node={n} flat={!groupByDirectory} />}
-              onActivate={(n) => n.file && void showChangesDiff([n.file])}
+              onActivate={(n) => {
+                clearTimeout(previewTimer.current);
+                if (n.file) void showChangesDiff([n.file]);
+              }}
               onJumpToSource={(n, sel) => {
                 const files = sel.has(n.key) ? filesUnder(tree, sel) : filesUnder([n]);
                 void executeAction("vcs.log.changes.jumpToSource", files);
@@ -527,6 +583,12 @@ export function changesMenu(changes: LogChange[], source?: { commit: Commit; tot
       arg: changes,
       disabled: !changes.some((c) => c.after && !c.readOnly),
     },
+    {
+      kind: "action",
+      action: "vcs.log.changes.openRepositoryVersion",
+      arg: changes,
+      disabled: !canOpenRepositoryVersion(changes),
+    },
     { kind: "separator" },
     {
       kind: "action",
@@ -603,6 +665,16 @@ function LineStats({ added, removed }: { added: number; removed: number }) {
 
 function ChangedFileRow({ node, flat = false }: { node: FileTreeNode<ChangedFile | LogChange>; flat?: boolean }) {
   const stats = nodeLineCount(node);
+  // A merge's "No merge conflicts" and "Changes to <parent>" nodes are labels, not folders (IDEA's tag nodes).
+  if (node.key === "merge:none") return <span className={clsx(styles.fileRow, styles.fileDir)}>{node.name}</span>;
+  if (!node.file && node.key.startsWith("parent:") && !node.key.slice("parent:".length).includes(":"))
+    return (
+      <span className={styles.fileRow}>
+        <span className={styles.fileName}>{node.name}</span>
+        <span className={styles.fileDir}>{fileCount(node.count)}</span>
+        {stats && <LineStats added={stats.added} removed={stats.removed} />}
+      </span>
+    );
   if (!node.file)
     return (
       <span className={styles.fileRow}>

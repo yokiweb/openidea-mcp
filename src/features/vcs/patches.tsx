@@ -34,8 +34,8 @@ import {
   type MenuItem,
 } from "@/ui";
 import { executeAction } from "@/platform/actions";
-import { bindingsFor, normalizeBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
-import { choosePath } from "@/platform/choosePath";
+import { shortcutLabel } from "@/platform/keymap";
+import { choosePath, chooseSavePath } from "@/platform/choosePath";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { notifications } from "@/workbench/contributions";
 import { ask } from "@/workbench/messages";
@@ -63,6 +63,7 @@ import styles from "./common.module.css";
 import { tx, useTx } from "@/platform/i18n";
 import previewStyles from "./ApplyPatch.module.css";
 import type { PatchDiffRequest } from "./patchDiff";
+import { useDiffSource } from "./diffSource";
 
 export type PatchOrigin =
   | { kind: "changes"; files: FileStatus[]; staging?: readonly StagingPatchEntry[] }
@@ -165,8 +166,7 @@ export function showCreatePatchForShelf(entry: ShelvedChangeList, path?: string)
 
 async function browseSave(current: string): Promise<string | null> {
   try {
-    const { save } = await import("@/platform/dialog");
-    return (await save({ defaultPath: current, filters: [{ name: "Patch", extensions: ["patch", "diff"] }] })) ?? null;
+    return await chooseSavePath({ defaultPath: current, filters: [{ name: "Patch", extensions: ["patch", "diff"] }] });
   } catch {
     return null;
   }
@@ -414,14 +414,11 @@ export async function showApplyPatch(from: "file" | "clipboard", path?: string) 
     } else {
       let file = path ?? null;
       if (!file) {
-        const { open } = await import("@/platform/dialog");
-        const picked = await open({
-          multiple: false,
+        file = await choosePath({
           directory: false,
           defaultPath: useVcs.getState().root ?? undefined,
           filters: [{ name: "Patch", extensions: ["patch", "diff"] }],
         });
-        file = typeof picked === "string" ? picked : null;
       }
       if (!file) return;
       sourcePath = file;
@@ -681,23 +678,8 @@ function ApplyPatchDialog({
     },
     [base, files, mapped, patch, placements, repo],
   );
-  useEffect(
-    () =>
-      registerKeyClaim((event, stroke) => {
-        if (
-          !activeFile ||
-          !(event.target instanceof Element) ||
-          !fileList.current?.contains(event.target.closest('[role="tree"]')) ||
-          !bindingsFor("vcs.showDiff").some((binding) => normalizeBinding(binding) === stroke)
-        )
-          return false;
-        event.preventDefault();
-        event.stopPropagation();
-        showDiff(activeFile);
-        return true;
-      }),
-    [activeFile, showDiff],
-  );
+  // A patch's diff shows in its own dialog, also for Show Diff in New Window.
+  useDiffSource(fileList, activeFile ? { show: () => showDiff(activeFile) } : null);
   const count = files?.length ?? 0;
   const needsDirectory = (file: PatchFile) =>
     file.missingBase || (!!placements.get(file.path)?.error && directoryMatches.has(file.path));
@@ -932,7 +914,7 @@ function ApplyPatchDialog({
                 value={choice ?? (base ? PROJECT_PATCH_TARGET : repo)}
                 options={[
                   { value: PROJECT_PATCH_TARGET, label: t("Project paths"), detail: base ?? root ?? undefined },
-                  ...roots.map((value) => ({ value, label: baseName(value), detail: value })),
+                  ...roots.map((value) => ({ value, label: baseName(value), detail: value, verbatim: true })),
                 ]}
                 onChange={(value) => {
                   if (choice === value) return;

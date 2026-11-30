@@ -1,7 +1,7 @@
 use super::Channel;
 use crate::{Host, Project};
 use ide_command::command;
-use ide_core::{IdeError, IdeResult, RequestId};
+use ide_core::{IdeError, IdeResult, IpcBytes, RequestId};
 use ide_vfs::FileEntry;
 use ide_workspace::DeletionUndo;
 use std::path::{Path, PathBuf};
@@ -158,24 +158,28 @@ pub async fn fs_read_dir(host: &Host, window: &str, path: PathBuf) -> IdeResult<
     // Runs on the blocking pool: on a network share (`\\wsl.localhost`) every stat is slow.
     let project = host.project(window);
     host.blocking(move || {
-        let excludes = project
-            .map(|p| {
-                // An attached project's folders follow its own exclusions.
-                let root = p.root_of(&path);
-                let globs = p.exclude_globs_in(&root);
-                // `read_dir` matches relative to the enclosing repository: re-anchor
-                // root patterns (`/build`) when the project is a repo subfolder.
-                let repo = root.ancestors().find(|d| d.join(".git").exists());
-                match repo.and_then(|r| root.strip_prefix(r).ok()).filter(|rel| !rel.as_os_str().is_empty()) {
-                    Some(rel) => {
-                        let rel = rel.to_string_lossy().replace('\\', "/");
-                        globs.into_iter().map(|g| if g.starts_with('/') { format!("/{rel}{g}") } else { g }).collect()
-                    }
-                    None => globs,
+        let Ok(p) = project else { return ide_vfs::read_dir(&path, &[]) };
+        // An attached project's folders follow its own exclusions.
+        let root = p.root_of(&path);
+        let globs = p.exclude_globs_in(&root);
+        // `read_dir` matches relative to the enclosing repository: re-anchor
+        // root patterns (`/build`) when the project is a repo subfolder. The
+        // watcher already found the project folder's repository; on a network
+        // share each `.git` probe up the tree is a round trip.
+        let repo = if root == p.root && p.watcher.root() == p.root {
+            p.watcher.repo_root().map(Path::to_path_buf)
+        } else {
+            root.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+        };
+        let excludes =
+            match repo.as_deref().and_then(|r| root.strip_prefix(r).ok()).filter(|rel| !rel.as_os_str().is_empty()) {
+                Some(rel) => {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    globs.into_iter().map(|g| if g.starts_with('/') { format!("/{rel}{g}") } else { g }).collect()
                 }
-            })
-            .unwrap_or_default();
-        ide_vfs::read_dir(&path, &excludes)
+                None => globs,
+            };
+        p.watcher.read_dir(&path, &excludes)
     })
     .await
 }
@@ -209,7 +213,7 @@ pub fn fs_create_file(host: &Host, window: &str, path: PathBuf) -> IdeResult<()>
 }
 
 #[command(trust = always)]
-pub async fn fs_create_file_bytes(host: &Host, window: &str, path: PathBuf, data: Vec<u8>) -> IdeResult<()> {
+pub async fn fs_create_file_bytes(host: &Host, window: &str, path: PathBuf, data: IpcBytes) -> IdeResult<()> {
     let project = host.project(window).ok();
     host.blocking(move || {
         ide_vfs::create_file_bytes(&path, &data)?;
@@ -226,6 +230,15 @@ pub async fn fs_create_file_bytes(host: &Host, window: &str, path: PathBuf, data
 #[command(trust = always)]
 pub fn fs_create_dir(path: PathBuf) -> IdeResult<()> {
     ide_vfs::create_dir(&path)
+}
+
+/// The scratch files' folder of this host (`<data dir>/scratches`), created. A remote window
+/// keeps its scratches on the server, where its file commands run.
+#[command(trust = always)]
+pub fn fs_scratches_dir(host: &Host) -> IdeResult<ide_core::IpcPath> {
+    let dir = host.data_dir.join("scratches");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.into())
 }
 
 /// Toggle Read-only Attribute: sets the writable bit (and the open document's
@@ -383,6 +396,7 @@ ide_command::domain!(
     fs_read_dir,
     fs_read_text,
     fs_rename,
+    fs_scratches_dir,
     fs_set_writable,
     fs_synchronize_directories,
     fs_undo_delete,

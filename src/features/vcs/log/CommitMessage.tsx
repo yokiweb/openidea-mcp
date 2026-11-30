@@ -1,7 +1,7 @@
 import type { Commit, LogDetails } from "@/bindings";
 import { writeClipboardText } from "@/platform/clipboard";
 import { tx } from "@/platform/i18n";
-import { Icon } from "@/ui";
+import { Dialog, Icon, selectableText } from "@/ui";
 import clsx from "clsx";
 import { CommitMessageContent } from "../CommitMessageContent";
 import styles from "../GitLog.module.css";
@@ -11,6 +11,7 @@ import { refLabels, type RefLabel } from "../logOptions";
 import { goToRef } from "../logStore";
 import { commitRepo } from "../multiRoot";
 import { currentRepo } from "../store";
+import { openDialog } from "../dialogs";
 
 const REF_KIND_CLASS = {
   head: styles.refHead,
@@ -141,6 +142,33 @@ export function CommitMessage({ commit, compact = false }: { commit: Commit; com
   );
 }
 
+export function openCommitMessages(commits: readonly Commit[]) {
+  if (!commits.length) return;
+  openDialog((close) => <CommitMessageDialog commits={commits} onClose={close} />);
+}
+
+function CommitMessageDialog({ commits, onClose }: { commits: readonly Commit[]; onClose: () => void }) {
+  return (
+    <Dialog
+      open
+      title={tx(commits.length > 1 ? "Commit Messages" : "Commit Message")}
+      onClose={onClose}
+      width={960}
+      maxHeight={720}
+      resizable="both"
+      buttons={[{ label: "Close", role: "cancel" }]}
+    >
+      <div className={clsx(styles.messageDialog, selectableText)}>
+        {commits.map((commit) => (
+          <div key={`${commitRepo(commit) ?? ""}:${commit.id}`} className={styles.messageDialogEntry}>
+            <CommitMessage commit={commit} />
+          </div>
+        ))}
+      </div>
+    </Dialog>
+  );
+}
+
 function signatureLabel(code: string) {
   return tx(
     (
@@ -183,10 +211,12 @@ export function CommitSignature({ commit }: { commit: Commit }) {
 function CommitMessageText({ text, repo }: { text: string; repo: string | null | undefined }) {
   return text.split(/\b([a-fA-F0-9]{7,64})\b/g).map((part, i) =>
     i % 2 ? (
+      // oxlint-disable-next-line react/no-array-index-key -- hashes can repeat; position is the identity
       <button type="button" className={styles.linkButton} key={i} onClick={() => void goToRef(part, repo)}>
         {part}
       </button>
     ) : (
+      // oxlint-disable-next-line react/no-array-index-key -- text parts can repeat; position is the identity
       <IssueText key={i} text={part} />
     ),
   );

@@ -5,7 +5,8 @@
   gap: var(--space-2);
   padding: 6px 10px;
   border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--accent) 14%, var(--bg-elev));
+  background: var(--bg-feedback-info);
+  box-shadow: inset 0 0 0 1px var(--border-feedback-info);
   color: var(--fg);
   font-size: var(--fs-small);
 }
@@ -19,27 +20,11 @@
 
 .builtinCard {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: 8px 12px;
+  flex-direction: column;
   border-radius: var(--radius-control);
   background: var(--bg-elev);
   box-shadow: inset 0 0 0 1px var(--border);
-}
-
-.builtinMain {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-0-5);
-  min-width: 0;
-}
-
-.builtinHeader {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1-5);
-  flex-wrap: wrap;
+  overflow: hidden;
 }
 
 .sectionNote {
@@ -59,7 +44,6 @@
 }
 
 .tagSuccess {
-  background: color-mix(in srgb, var(--success) 18%, var(--bg-elev));
   color: var(--success);
 }
 
@@ -116,7 +100,7 @@
   flex-direction: column;
   gap: var(--space-0-5);
   padding: 5px 8px;
-  border-radius: var(--radius-small, 3px);
+  border-radius: var(--radius-small);
   background: var(--bg-elev);
   box-shadow: inset 0 0 0 1px var(--border);
 }
@@ -128,6 +112,10 @@
 }
 
 .toolDesc {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   color: var(--fg-muted);
   line-height: 1.35;
 }
@@ -246,13 +234,11 @@
 .segmentBtn {
   padding: 3px 10px;
   border: 0;
-  border-radius: var(--radius-small, 3px);
+  border-radius: var(--radius-small);
   background: transparent;
   color: var(--fg-muted);
   font: inherit;
   font-size: var(--fs-small);
-  font-weight: 500;
-  cursor: pointer;
 }
 
 .segmentActive {
@@ -279,7 +265,6 @@
   color: var(--fg-secondary);
   font: inherit;
   font-size: var(--fs-small);
-  cursor: pointer;
 }
 
 .agentChip:hover {

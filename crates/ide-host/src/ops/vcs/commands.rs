@@ -3,6 +3,7 @@ use super::*;
 use crate::Host;
 use crate::Project;
 use crate::ops::Channel;
+use crate::ops::blocking;
 use ide_command::command;
 use ide_core::error::PushDivergence;
 use ide_core::ipc_path::IpcPath;
@@ -21,6 +22,12 @@ struct LogAccess {
     project: Option<std::sync::Arc<Project>>,
     external: Option<std::sync::Arc<Repo>>,
     cache: PathBuf,
+}
+
+fn external_log_of(host: &Host, window: &str, path: &Path) -> Option<std::sync::Arc<Repo>> {
+    host.external_logs.read().get(host.owner_window(window)).and_then(|repos| {
+        repos.iter().filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().components().count()).cloned()
+    })
 }
 
 /// Immutable Git objects exposed through the editor's ordinary read-only VFS.
@@ -80,9 +87,7 @@ async fn revision_text(
     encoding: Option<&str>,
 ) -> IdeResult<Option<(String, &'static encoding_rs::Encoding, bool)>> {
     let project = host.project(window).ok();
-    let external = host.external_logs.read().get(host.owner_window(window)).and_then(|rs| {
-        rs.iter().filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().components().count()).cloned()
-    });
+    let external = external_log_of(host, window, path);
     let (path, rev, encoding) = (path.to_path_buf(), rev.to_owned(), encoding.map(str::to_owned));
     blocking(move || {
         fn with_repo<T>(
@@ -170,6 +175,14 @@ pub struct VcsRoot {
     /// The history ends at a shallow boundary rather than at the initial commit.
     #[serde(default)]
     pub shallow: bool,
+    /// The root `.gitattributes` tracks files with Git LFS.
+    #[serde(default)]
+    #[specta(optional)]
+    pub lfs: bool,
+    /// Submodules (repository-relative) whose checkout was never initialized.
+    #[serde(default)]
+    #[specta(optional)]
+    pub uninitialized_submodules: Vec<String>,
     /// Remote availability is unknown in Restricted Mode or when config cannot be read.
     #[serde(default)]
     #[specta(optional)]
@@ -215,6 +228,12 @@ pub enum RemoteOp {
     UpdateSubmodule {
         parent: PathBuf,
     },
+    /// Git › Pull LFS Objects.
+    PullLfs,
+    /// Git › Submodules › Initialize Submodules.
+    InitSubmodules,
+    /// Git › Submodules › Sync Submodule URLs.
+    SyncSubmodules,
     /// Update Project › Reset to the Remote Branch.
     ResetToUpstream,
     Push {
@@ -413,10 +432,6 @@ fn per_backend(
     per_repo(project, paths, recorded, |r, paths| f(r as &dyn Backend, paths))
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> IdeResult<T> + Send + 'static) -> IdeResult<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| ide_core::IdeError::internal(e.to_string()))?
-}
-
 fn with_shelf_batch<T>(project: &Project, batch: Option<String>, operation: impl FnOnce() -> T) -> T {
     let Some(batch) = batch.and_then(|id| uuid::Uuid::parse_str(&id).ok()) else { return operation() };
     let repos = project.repos();
@@ -558,6 +573,13 @@ pub async fn vcs_roots(host: &Host, window: &str) -> IdeResult<Vec<VcsRoot>> {
                     head,
                     head_commit,
                     shallow: r.is_shallow().unwrap_or(false),
+                    lfs: r.uses_lfs(),
+                    uninitialized_submodules: r
+                        .uninitialized_submodules()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|path| ide_core::ipc_path::to_ipc(path))
+                        .collect(),
                     has_remotes: trusted.then(|| r.has_remotes().ok()).flatten(),
                     resolved_conflicts,
                 }
@@ -625,9 +647,7 @@ pub async fn vcs_staging_line_hunks(
 #[command(trust = always)]
 pub async fn vcs_file_at(host: &Host, window: &str, path: PathBuf, rev: Option<String>) -> IdeResult<Option<String>> {
     let project = host.project(window).ok();
-    let external = host.external_logs.read().get(host.owner_window(window)).and_then(|rs| {
-        rs.iter().filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().components().count()).cloned()
-    });
+    let external = external_log_of(host, window, &path);
     blocking(move || {
         if let Some(project) = project {
             return project.with_log_backend_of(&path, |r| {
@@ -643,14 +663,37 @@ pub async fn vcs_file_at(host: &Host, window: &str, path: PathBuf, rev: Option<S
     .await
 }
 
+/// An image at the selected Git revision or index stage as a data URL, absent if the path is missing.
+#[command(trust = always)]
+pub async fn vcs_image_at(host: &Host, window: &str, path: PathBuf, rev: String) -> IdeResult<Option<String>> {
+    let project = host.project(window).ok();
+    let external = external_log_of(host, window, &path);
+    blocking(move || {
+        let mime = ide_vfs::image_mime(&path)
+            .ok_or_else(|| ide_core::IdeError::invalid(format!("{} is not a supported image", path.display())))?;
+        let read = |repo: &Repo| repo.file_bytes_at_bounded(&path, &rev, ide_vfs::MAX_IMAGE_SIZE as usize);
+        let bytes = if let Some(project) = project {
+            if !ide_vfs::on_local_drive(&path)
+                && external.is_none()
+                && !project.repos().all().iter().any(|repo| ide_vfs::same_share(repo.root(), &path))
+            {
+                return Err(ide_core::IdeError::invalid("image is not on a local drive or an opened share"));
+            }
+            project.with_log_repo_of(&path, read)?
+        } else {
+            read(external.as_deref().ok_or_else(|| ide_core::IdeError::unavailable("external Git log is not open"))?)?
+        };
+        Ok(bytes.map(|bytes| format!("data:{mime};base64,{}", ide_vfs::base64(&bytes))))
+    })
+    .await
+}
+
 /// The file's git mode at `rev` (`100644`, `100755`, `120000`…), `"WT"` for the
 /// worktree; `None` when absent there. Lets the diff viewer report a mode-only change.
 #[command(trust = trusted)]
 pub async fn vcs_file_mode(host: &Host, window: &str, path: PathBuf, rev: Option<String>) -> IdeResult<Option<String>> {
     let project = host.project(window).ok();
-    let external = host.external_logs.read().get(host.owner_window(window)).and_then(|rs| {
-        rs.iter().filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().components().count()).cloned()
-    });
+    let external = external_log_of(host, window, &path);
     blocking(move || {
         if let Some(project) = project {
             return project.with_log_backend_of(&path, |r| r.file_mode_at(&path, rev.as_deref()));
@@ -746,6 +789,73 @@ pub async fn vcs_block_history(
     result
 }
 
+/// History for Selection summary: revision headers plus the initial diff batch
+/// (or all diffs for small selections/histories). Cancellable with `cancel_request(request)`.
+#[command(trust = always)]
+pub async fn vcs_block_history_summary(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    path: PathBuf,
+    text: Option<String>,
+    lines: (u32, u32),
+) -> IdeResult<BlockHistorySummary> {
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = blocking(move || {
+        let text = text.or_else(|| project.documents.text_of(&path));
+        project.with_repo_of(&path, |r| {
+            r.block_history_summary(&path, text.as_deref(), lines, project.vcs_encoding(&path, None)?, &cancel)
+        })
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+/// Diffs for up to four revisions of a selection history, walking from `anchor` with `--skip`.
+#[command(trust = always)]
+pub async fn vcs_block_history_revisions(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    path: PathBuf,
+    anchor: BlockHistoryAnchor,
+    index: u32,
+    commits: Vec<String>,
+) -> IdeResult<Vec<BlockRevision>> {
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = blocking(move || {
+        project.with_repo_of(&path, |r| {
+            r.block_history_revisions(&path, &anchor, index, &commits, project.vcs_encoding(&path, None)?, &cancel)
+        })
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
+/// The diffs of up to four revisions read from their spots ([`Repo::block_history_revisions_at`]).
+#[command(trust = always)]
+pub async fn vcs_block_history_revisions_at(
+    host: &Host,
+    window: &str,
+    request: RequestId,
+    path: PathBuf,
+    spots: Vec<BlockRevisionSpot>,
+) -> IdeResult<Vec<BlockRevision>> {
+    let project = host.project(window)?;
+    let cancel = host.begin_project_read_request(window, request);
+    let result = blocking(move || {
+        project
+            .with_repo_of(&path, |r| r.block_history_revisions_at(&spots, project.vcs_encoding(&path, None)?, &cancel))
+    })
+    .await;
+    host.end_request(request);
+    result
+}
+
 #[command(trust = always)]
 pub async fn vcs_log(host: &Host, window: &str, repo: Option<PathBuf>, query: LogQuery) -> IdeResult<Vec<Commit>> {
     let project = LogAccess::new(host, window, repo.as_deref());
@@ -801,6 +911,7 @@ pub async fn vcs_log_users(host: &Host, window: &str, repo: Option<PathBuf>) -> 
 
 #[command(trust = always)]
 pub async fn vcs_open_external_log(host: &Host, window: &str, path: PathBuf) -> IdeResult<ide_core::IpcPath> {
+    host.ensure_git_enabled(window)?;
     let path = dunce::canonicalize(path)?;
     let repo = Repo::discover(&path)?.ok_or_else(|| ide_core::IdeError::unavailable("folder is not a Git worktree"))?;
     let root = repo.root().to_path_buf();
@@ -1686,7 +1797,9 @@ pub async fn vcs_remote(
             | RemoteOp::PullFrom { .. }
             | RemoteOp::UpdateProjectBranch { .. }
             | RemoteOp::ResetToUpstream => Some("Git pull"),
-            RemoteOp::UpdateSubmodule { .. } => Some("Git submodule update"),
+            RemoteOp::UpdateSubmodule { .. } | RemoteOp::InitSubmodules => Some("Git submodule update"),
+            RemoteOp::SyncSubmodules => Some("Git submodule sync"),
+            RemoteOp::PullLfs => Some("Git LFS pull"),
             _ => None,
         };
         with_shelf_batch(&project, shelf_batch, || {
@@ -1722,6 +1835,9 @@ pub async fn vcs_remote(
                 RemoteOp::UpdateSubmodule { parent } => project.with_repo_at(Some(&parent), |parent| {
                     r.update_from_superproject(parent, &cancel, &out).map(|()| None)
                 }),
+                RemoteOp::PullLfs => r.pull_lfs(&cancel, &out).map(|()| None),
+                RemoteOp::InitSubmodules => r.init_submodules(&cancel, &out).map(|()| None),
+                RemoteOp::SyncSubmodules => r.sync_submodules(&cancel, &out).map(|()| None),
                 RemoteOp::ResetToUpstream => r.reset_to_upstream_with_tags(tags_mode, &cancel, &out).map(|()| None),
                 RemoteOp::Push { force_with_lease, set_upstream, tags, force, no_verify } => r
                     .push_with(PushOptions { force_with_lease, force, set_upstream, tags, no_verify }, &cancel, &out)
@@ -1887,6 +2003,9 @@ pub async fn vcs_clone(
     on_output: Channel<String>,
 ) -> IdeResult<()> {
     let settings = host.global_settings.effective();
+    if !settings.vcs.git.enabled {
+        return Err(ide_core::IdeError::unavailable("Git integration is disabled in Settings › Version Control › Git"));
+    }
     let recurse_submodules = settings.vcs.git.clone_submodules;
     let cancel = host.begin_request(request);
     let result = tokio::task::spawn_blocking(move || {
@@ -1901,11 +2020,21 @@ pub async fn vcs_clone(
 }
 
 /// `git init` in `dir` (VCS › Create Git Repository…): with the git of the window's project when
-/// it is trusted, the default one in a window without a project.
+/// it is trusted, the default one in a window without a project. The project's repositories are
+/// detected again before it returns, so the new one is known to the next command.
 #[command(trust = always)]
 pub async fn vcs_init(host: &Host, window: &str, dir: PathBuf) -> IdeResult<()> {
-    let git = host.project(window).ok().and_then(|p| p.git_executable());
-    blocking(move || ide_vcs::with_git_executable(git.as_deref(), || ide_vcs::init(&dir))).await
+    host.ensure_git_enabled(window)?;
+    let project = host.project(window).ok();
+    let git = project.as_ref().and_then(|p| p.git_executable());
+    blocking(move || {
+        ide_vcs::with_git_executable(git.as_deref(), || ide_vcs::init(&dir))?;
+        if let Some(p) = project {
+            p.refresh_repositories();
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Settings › Git › Test: runs `git --version` on `path`, or on the auto-detected
@@ -1976,6 +2105,33 @@ pub async fn vcs_gpg_signing_keys(
     let project = host.project(window)?;
     let cancel = host.begin_project_request(window, request);
     let result = blocking(move || project.with_repo_at(Some(&repo), |repo| repo.gpg_signing_keys(&cancel))).await;
+    host.end_request(request);
+    result
+}
+
+/// Lists SSH public keys from ssh-agent and `~/.ssh` for SSH commit signing.
+#[command(trust = trusted)]
+pub async fn vcs_ssh_signing_keys(
+    host: &Host,
+    window: &str,
+    repo: PathBuf,
+    request: RequestId,
+) -> IdeResult<Vec<SshSigningKey>> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking(move || project.with_repo_at(Some(&repo), |repo| repo.ssh_signing_keys(&cancel))).await;
+    host.end_request(request);
+    result
+}
+
+/// Git LFS files of the repository still checked out as pointer files, and whether git-lfs runs.
+#[command(trust = trusted)]
+pub async fn vcs_lfs_status(host: &Host, window: &str, repo: PathBuf, request: RequestId) -> IdeResult<LfsStatus> {
+    host.require_trust(window)?;
+    let project = host.project(window)?;
+    let cancel = host.begin_project_request(window, request);
+    let result = blocking(move || project.with_repo_at(Some(&repo), |repo| repo.lfs_status(&cancel))).await;
     host.end_request(request);
     result
 }
@@ -3157,6 +3313,9 @@ ide_command::domain!(
     vcs_apply_mapped_patch,
     vcs_blame,
     vcs_block_history,
+    vcs_block_history_summary,
+    vcs_block_history_revisions,
+    vcs_block_history_revisions_at,
     vcs_branch_info,
     vcs_check_incoming,
     vcs_branches,
@@ -3178,7 +3337,9 @@ ide_command::domain!(
     vcs_config_get,
     vcs_config_get_bool,
     vcs_signing_config,
+    vcs_lfs_status,
     vcs_gpg_signing_keys,
+    vcs_ssh_signing_keys,
     vcs_edit_signing,
     vcs_watch_commit_messages,
     vcs_set_user_identity,
@@ -3203,6 +3364,7 @@ ide_command::domain!(
     vcs_discard,
     vcs_edit_remote,
     vcs_file_at,
+    vcs_image_at,
     vcs_file_mode,
     vcs_diff_entries,
     vcs_git_version,

@@ -2,24 +2,33 @@
 import { generateActionIcon, isGenerateAction } from "./generate";
 import type { EditorView } from "@codemirror/view";
 import { executeAction, registerActions, type Action } from "@/platform/actions";
-import { activeEditor, editorsFor, registerSaveParticipant, whenSynced, type TextEditorHandle } from "@/editor/api";
+import {
+  activeEditor,
+  editorsFor,
+  focusedCellEditor,
+  registerSaveParticipant,
+  whenSynced,
+  type TextEditorHandle,
+} from "@/editor/api";
 import { call, commands } from "@/platform/ipc";
 import { maybeEditorService } from "@/workbench/contributions";
 import { useProject } from "@/platform/project";
 import { validateLanguages } from "@/platform/languageSettings";
 import type { Settings } from "@/bindings";
-import { explicitCompletion } from "./completion";
+import { basicCompletion, smartTypeCompletion } from "./completion";
+import { SMART_TYPE_LANGUAGES } from "./smartCompletion";
 import { triggerSignatureHelp } from "./signature";
 import { quickDefinition, quickDocumentation } from "./hover";
 import { expressionTypeInfo } from "./typeInfo";
 import { gotoHighlightedUsage, gotoTargets, highlightUsages } from "./navigation";
 import { gotoDiagnostic, showErrorDescription } from "./diagnostics";
 import { applyKindSilently, applyQuickFix, runKindAction, showIntentions } from "./intentions";
-import { docOf } from "./lsp";
+import { docOf, reportLspError } from "./lsp";
 import { languageSemantics } from "./semantic";
+import { caretAnchor, openPopup } from "./popupStore";
 import { workflowSettings, type ActionsOnSaveValid } from "@/platform/workflowSettings";
 import { startRename } from "./rename";
-import { formatDocument, reformatDialog, type FormatResult } from "./format";
+import { fixRuffDocument, formatDocument, reformatDialog, type FormatResult } from "./format";
 import { showHint } from "./hint";
 import {
   refactorThis,
@@ -29,14 +38,16 @@ import {
   startHierarchyRefactoring,
 } from "@/editor/refactor";
 import { evaluateWhen } from "@/platform/context";
+import { isolateHistory } from "@codemirror/commands";
+import { textEditsToChanges } from "./positions";
 import { tx } from "@/platform/i18n";
 
 /** Editor actions apply to the active text editor unless a tool window or popup owns the keyboard. */
 export const EDITOR_WHEN = "textEditorActive && (editorFocus || !toolWindowFocus)";
 
 /**
- * Languages whose servers offer Generate (constructors, accessors, overrides…).
- * Elsewhere the Generate shortcut (⌘N / Alt+Insert) yields to the New popup, as in IDEA.
+ * Languages whose servers (or, for Python, the editor itself) offer Generate (constructors,
+ * accessors, overrides…). Elsewhere the Generate shortcut (⌘N / Alt+Insert) yields to the New popup, as in IDEA.
  */
 const GENERATE_LANGUAGES = [
   "java",
@@ -57,11 +68,19 @@ const GENERATE_LANGUAGES = [
   "swift",
   "dart",
   "php",
+  "python",
 ];
 export const GENERATE_KEY_WHEN = GENERATE_LANGUAGES.map((id) => `editorLangId == ${id}`).join(" || ");
 
 function withEditor(run: (view: EditorView) => unknown): Action["run"] {
   return () => {
+    // While a notebook cell editor has focus it is the editor the action runs in
+    // (the notebook publishes the editor context keys for it), never the last text tab.
+    const cell = focusedCellEditor();
+    if (cell) {
+      void run(cell);
+      return;
+    }
     const ed = activeEditor();
     if (!ed) return;
     void run(ed.view);
@@ -73,6 +92,7 @@ async function mountedEditor(path: string, frames = 60): Promise<TextEditorHandl
   for (let i = 0; i < frames; i++) {
     const ed = editorsFor(path)[0];
     if (ed) return ed;
+    // oxlint-disable-next-line no-await-in-loop -- polling for the editor to mount; each delay follows the previous check
     await new Promise((r) => setTimeout(r, 16));
   }
   return null;
@@ -137,6 +157,30 @@ const optimizeImports = async (v: EditorView) => {
   });
 };
 
+/** Rearrange Code: class members in arrangement order (Python), as one undo step. */
+async function rearrange(view: EditorView) {
+  const doc = docOf(view);
+  if (!doc || doc.readOnly) return;
+  await whenSynced(view);
+  const state = view.state;
+  let edits;
+  try {
+    edits = await call(commands.docRearrange(doc.doc));
+  } catch (e) {
+    reportLspError(view, e, true);
+    return;
+  }
+  if (view.state.doc !== state.doc) return showHint(view, "The file changed while rearranging; try again");
+  if (!edits.length)
+    return showHint(view, "Nothing to rearrange: members are in order, or moving them could change the class");
+  view.dispatch({
+    changes: textEditsToChanges(state.doc, edits),
+    userEvent: "format.rearrange",
+    annotations: isolateHistory.of("full"),
+    scrollIntoView: false,
+  });
+}
+
 export interface CleanupOptions {
   fixAll?: boolean;
   optimizeImports?: boolean;
@@ -200,23 +244,39 @@ function editorAction(
   return { id, title, category, when: EDITOR_WHEN, run: withEditor(run), ...extra };
 }
 
-/** Whether saving a `language` file formats it: Format on save, or Run on save of an external formatter. */
+/**
+ * Whether saving a `language` file formats it: Format on save, or Run on save of an external
+ * formatter. dprint's covers any language its configuration does (the backend decides).
+ */
 export function formatsOnSave(settings: Settings | null, language: string): boolean {
-  const { prettier, oxfmt, biome, ruff } = validateLanguages(settings?.languages);
+  const { prettier, oxfmt, biome, dprint, ruff, black } = validateLanguages(settings?.languages);
+  // MDX follows the Markdown entry of the formatters' language lists (as in the backend).
+  const entry = language === "mdx" ? "markdown" : language;
   return (
     !!settings?.editor?.formatOnSave ||
-    [prettier, oxfmt, biome, ruff].some((formatter) => formatter.runOnSave && formatter.languages.includes(language))
+    dprint.runOnSave ||
+    [prettier, oxfmt, biome, ruff, black].some(
+      (formatter) => formatter.runOnSave && formatter.languages.includes(entry),
+    )
   );
 }
 
-/** Format on save (settings.editor.formatOnSave), run by editor/core before writing. */
+/** Whether saving a Python file applies Ruff's safe lint fixes, independently of formatting. */
+export function ruffFixesOnSave(settings: Settings | null, language: string): boolean {
+  return language === "python" && validateLanguages(settings?.languages).ruff.fixOnSave;
+}
+
+/** Ruff safe fixes, then format on save, run by editor/core before writing the current text. */
 export function registerFormatOnSave(): () => void {
   return registerSaveParticipant({
     id: "lsp.formatOnSave",
     order: 50,
     beforeSave: async (ctx, handle) => {
-      if (!handle || ctx.readOnly || !formatsOnSave(useProject.getState().settings, ctx.language)) return;
-      await formatDocument(handle.view, { explicit: false, selectionOnly: false, onSave: true });
+      if (!handle || ctx.readOnly) return;
+      const settings = useProject.getState().settings;
+      if (ruffFixesOnSave(settings, ctx.language)) await fixRuffDocument(handle.view);
+      if (formatsOnSave(settings, ctx.language))
+        await formatDocument(handle.view, { explicit: false, selectionOnly: false, onSave: true });
     },
   });
 }
@@ -241,9 +301,13 @@ export function registerActionsOnSave(): () => void {
 
 export function registerLspActions(): () => void {
   return registerActions([
-    editorAction("code.completion", "Basic", "Code Completion", (v) => explicitCompletion(v), {
+    editorAction("code.completion", "Basic", "Code Completion", (v) => basicCompletion(v), {
       icon: "list",
       keywords: ["code completion", "basic completion", "autocomplete"],
+    }),
+    editorAction("code.smartTypeCompletion", "Smart Type", "Code Completion", smartTypeCompletion, {
+      when: `${EDITOR_WHEN} && (${[...SMART_TYPE_LANGUAGES].map((id) => `editorLangId == ${id}`).join(" || ")})`,
+      keywords: ["smart completion", "smart type completion", "expected type"],
     }),
     editorAction("code.parameterInfo", "Parameter Info", "Code", (v) => triggerSignatureHelp(v, true)),
     editorAction("code.quickDocumentation", "Quick Documentation", "Code", quickDocumentation, {
@@ -290,11 +354,25 @@ export function registerLspActions(): () => void {
       { keywords: ["format", "biome"] },
     ),
     editorAction(
+      "code.reformatWithDprint",
+      "Reformat with dprint",
+      "Code",
+      (v) => formatDocument(v, { explicit: true, tool: "dprint" }),
+      { keywords: ["format", "dprint"] },
+    ),
+    editorAction(
       "code.reformatWithRuff",
       "Reformat with Ruff",
       "Code",
       (v) => formatDocument(v, { explicit: true, tool: "ruff" }),
       { keywords: ["format", "ruff", "python"] },
+    ),
+    editorAction(
+      "code.reformatWithBlack",
+      "Reformat with Black",
+      "Code",
+      (v) => formatDocument(v, { explicit: true, tool: "black" }),
+      { keywords: ["format", "black", "python"] },
     ),
     editorAction("code.reformatDialog", "Reformat File…", "Code", (v) =>
       reformatDialog(v, (view) => applyKindSilently(view, "source.organizeImports")),
@@ -304,6 +382,10 @@ export function registerLspActions(): () => void {
     }),
     editorAction("code.fixStylelintProblems", "Fix Stylelint Problems", "Code", fixStylelintProblems, {
       keywords: ["stylelint", "lint", "css", "fix all"],
+    }),
+    editorAction("code.rearrange", "Rearrange Code", "Code", rearrange, {
+      when: `${EDITOR_WHEN} && editorLangId == python`,
+      keywords: ["arrange", "sort", "members", "methods", "order"],
     }),
     editorAction("code.optimizeImports", "Optimize Imports", "Code", optimizeImports, {
       keywords: ["organize imports"],
@@ -381,6 +463,9 @@ export function registerLspActions(): () => void {
       category: "Refactor",
       when: "projectOpen",
       run: ({ ctx }) => {
+        // A focused notebook cell is the editor here, like for Show Context Actions.
+        const cell = focusedCellEditor();
+        if (cell && evaluateWhen(EDITOR_WHEN, ctx)) return refactorThis(cell, startRename);
         const ed = activeEditor();
         if (ed && evaluateWhen(EDITOR_WHEN, ctx)) return refactorThis(ed.view, startRename);
         showNothingHere();
@@ -401,6 +486,9 @@ export function registerLspActions(): () => void {
     editorAction("refactor.extractInterface", "Extract Interface…", "Refactor", (v) =>
       runRefactoring(v, "extractInterface"),
     ),
+    editorAction("refactor.extractTypeAlias", "Extract Type Alias…", "Refactor", (v) =>
+      runRefactoring(v, "extractTypeAlias"),
+    ),
     editorAction("refactor.move", "Move…", "Refactor", (v) => runRefactoring(v, "move")),
     editorAction("refactor.changeSignature", "Change Signature…", "Refactor", (v) =>
       runRefactoring(v, "changeSignature"),
@@ -417,6 +505,18 @@ export function registerLspActions(): () => void {
           label: tx("Generate"),
           compact: true,
           actionIcon: generateActionIcon,
+          fallback: async () => {
+            const entries = languageSemantics(docOf(v)?.language)?.generate?.(v) ?? [];
+            if (!entries.length) return false;
+            openPopup({
+              kind: "list",
+              anchor: caretAnchor(v, v.state.selection.main.head),
+              title: tx("Generate"),
+              compact: true,
+              items: entries.map((e) => ({ id: e.id, label: tx(e.label), icon: e.icon, run: () => void e.run() })),
+            });
+            return true;
+          },
         }),
       { keyWhen: GENERATE_KEY_WHEN },
     ),
@@ -438,7 +538,12 @@ export function registerLspActions(): () => void {
       }),
     ),
     editorAction("code.overrideMethods", "Override Methods…", "Code", (v) =>
-      runKindAction(v, "", { title: OVERRIDE_TITLE, none: "Nothing to override", label: "Override Members" }),
+      runKindAction(v, "", {
+        title: OVERRIDE_TITLE,
+        none: "Nothing to override",
+        label: "Override Members",
+        fallback: () => languageSemantics(docOf(v)?.language)?.overrideMethods?.(v) ?? Promise.resolve(false),
+      }),
     ),
     editorAction("code.expressionTypeInfo", "Expression Type Info", "View", expressionTypeInfo, {
       keywords: ["type of expression", "show type"],

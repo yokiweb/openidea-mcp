@@ -32,7 +32,7 @@ const owners = (km: Record<string, string[]>, key: string) =>
 // parent collisions are not introduced by this preset; new pairs must be reviewed here.
 const shared = [
   ["navigate.gotoClass", "terminal.new"],
-  ["navigate.gotoLine", "agents.focusInput"],
+  ["navigate.gotoLine", "agents.focusInput", "vcs.log.focusTextFilter"],
   ["navigate.recentLocations", "project.open", "debug.jumpToSource", "diff.jumpToSource", "find.popup.openResult"],
   [
     "navigate.declaration",
@@ -70,6 +70,7 @@ const shared = [
     "github.refresh",
     "github.pullRequest.refresh",
     "github.pullRequest.timeline.refresh",
+    "vcs.log.refresh",
   ],
   [
     "debug.runToCursor",
@@ -77,6 +78,7 @@ const shared = [
     "github.refresh",
     "github.pullRequest.refresh",
     "github.pullRequest.timeline.refresh",
+    "vcs.log.refresh",
   ],
   ["editor.increaseFontSize", "image.zoomIn"],
   ["editor.decreaseFontSize", "image.zoomOut"],
@@ -123,6 +125,7 @@ describe.each(presets)("%s", (preset, title, km, parent, mod) => {
     ["navigate.gotoFile", "Shift+R"],
     ["navigate.gotoClass", "Shift+T"],
     ["code.deleteLine", "D"],
+    ["code.deleteToLineEnd", "Shift+Delete"],
     ["code.showIntentions", "1"],
     ["code.optimizeImports", "Shift+O"],
     ["code.reformat", "Shift+F"],
@@ -289,4 +292,20 @@ it("renames in the project view although the preset shares Alt+Shift+R with the 
     disposers.forEach((dispose) => dispose());
     for (const key of ["projectOpen", "vcsAvailable", "projectViewFocus"]) clearContext(key);
   }
+});
+
+it("keeps Eclipse's Find Word at Caret binding and removals", () => {
+  expect(eclipseWindows["find.wordAtCaret"]).toEqual(["Ctrl+F12"]);
+  expect(eclipseWindows["find.previousWordAtCaret"]).toEqual([]);
+  expect(eclipseMacos["find.wordAtCaret"]).toEqual([]);
+  expect(eclipseMacos["find.previousWordAtCaret"]).toEqual([]);
+});
+
+it("keeps Ctrl+PageUp / Ctrl+PageDown for the editor tabs, as Eclipse removes Move Caret to Page Top / Bottom", () => {
+  for (const km of [eclipseWindows, eclipseMacos]) {
+    expect(km["editor.moveToPageTop"]).toEqual([]);
+    expect(km["editor.moveToPageBottom"]).toEqual([]);
+  }
+  expect(eclipseWindows["editor.prevTab"]).toContain("Ctrl+PageUp");
+  expect(eclipseWindows["editor.nextTab"]).toContain("Ctrl+PageDown");
 });

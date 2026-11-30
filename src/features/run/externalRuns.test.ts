@@ -91,7 +91,11 @@ describe("adopting backend-owned runs (in-app MCP)", () => {
     await adoptExternalRuns([info(9)]);
     onRunExited(9, 0);
     await vi.waitFor(() => expect(useRun.getState().sessions[0]!.status).toBe("finished"));
-    for (let i = 0; i < 4; i++) await adoptExternalRuns([]);
+    // 每轮同步都依赖上一轮游标推进，必须串行。
+    for (let i = 0; i < 4; i++) {
+      // eslint-disable-next-line no-await-in-loop
+      await adoptExternalRuns([]);
+    }
     const calls = ipc.fsReadRange.mock.calls.length;
     await adoptExternalRuns([]);
     expect(ipc.fsReadRange.mock.calls.length).toBe(calls);

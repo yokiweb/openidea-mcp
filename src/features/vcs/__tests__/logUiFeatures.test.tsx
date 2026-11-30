@@ -233,6 +233,22 @@ describe("log controls", () => {
     expect(useLogOptions.getState().columnWidths.hash).toBe(42); // 72 - 30
   });
 
+  it("dragging the first column's divider resizes the Repository column", async () => {
+    useVcs.setState({ roots: ["/repo", "/other"] });
+    useLogOptions.setState({ showColumnHeaders: true, showRepository: true });
+    render(<LogView />);
+    // Commit is first by default; with Repository on its left its divider is live.
+    const handle = await screen.findByRole("separator", { name: "Resize Commit column" });
+    handle.setPointerCapture = vi.fn();
+    handle.hasPointerCapture = () => true;
+    handle.releasePointerCapture = vi.fn();
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 7, clientX: 100 });
+    fireEvent.pointerMove(handle, { pointerId: 7, clientX: 140 });
+    fireEvent.pointerUp(handle, { pointerId: 7, clientX: 140 });
+    expect(useLogOptions.getState().columnWidths.repository).toBe(140); // 100 + 40
+    expect(screen.getByText("Repository").style.width).toBe("140px");
+  });
+
   it("hides column dividers by default and shows them via the option", async () => {
     useLogOptions.setState({ showColumnHeaders: true, showColumnDividers: false });
     const { rerender } = render(<LogView />);
@@ -260,6 +276,48 @@ describe("log controls", () => {
     fireEvent.contextMenu(author, { bubbles: true, clientX: 10, clientY: 10 });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Hide Column" }));
     expect(useLogOptions.getState().showAuthor).toBe(false);
+  });
+
+  it.each([
+    ["first column", ["author", "subject", "date"]],
+    ["first shown column, after a hidden one", ["hash", "author", "subject", "date"]],
+  ])("without headers, a row strip of the %s resizes the Repository column", async (_, columnOrder) => {
+    useVcs.setState({ roots: ["/repo", "/other"] });
+    const tip = { ...c("tip"), repo: "/repo" };
+    api.commits = [tip];
+    useLogOptions.setState({ showRepository: true, showHash: false, columnOrder });
+    render(<LogView />);
+    const rows = await within(screen.getByRole("listbox", { name: "Commits" })).findAllByRole("option");
+    const strip = rows[0]!.querySelector<HTMLElement>('[class*="columnResize"]')!;
+    strip.setPointerCapture = vi.fn();
+    strip.hasPointerCapture = () => true;
+    strip.releasePointerCapture = vi.fn();
+    // Author is first and Repository is on its left: the pair trades width.
+    fireEvent.pointerDown(strip, { button: 0, pointerId: 9, clientX: 100 });
+    fireEvent.pointerMove(strip, { pointerId: 9, clientX: 130 });
+    fireEvent.pointerUp(strip, { pointerId: 9, clientX: 130 });
+    expect(useLogOptions.getState().columnWidths.repository).toBe(130);
+    expect(rows[0]!.querySelector<HTMLElement>('[class*="colRepository"]')!.style.width).toBe("130px");
+  });
+
+  it("without headers, a row strip on a leading Commit cell resizes the Repository column", async () => {
+    useVcs.setState({ roots: ["/repo", "/other"] });
+    const tip = { ...c("tip"), repo: "/repo" };
+    api.commits = [tip];
+    // Defaults: headers hidden, Commit first.
+    useLogOptions.setState({ showRepository: true });
+    render(<LogView />);
+    const rows = await within(screen.getByRole("listbox", { name: "Commits" })).findAllByRole("option");
+    const strip = rows[0]!.querySelector<HTMLElement>('[class*="colSubject"] > [class*="columnResize"]')!;
+    strip.setPointerCapture = vi.fn();
+    strip.hasPointerCapture = () => true;
+    strip.releasePointerCapture = vi.fn();
+    fireEvent.pointerDown(strip, { button: 0, pointerId: 9, clientX: 100 });
+    fireEvent.pointerMove(strip, { pointerId: 9, clientX: 130 });
+    fireEvent.pointerUp(strip, { pointerId: 9, clientX: 130 });
+    expect(useLogOptions.getState().columnWidths.repository).toBe(130);
+    // The strip swallows the press, so the row is not selected.
+    expect(useGitLog.getState().selected).toBeNull();
   });
 
   it("exposes a full-height column divider on data rows", async () => {
@@ -486,11 +544,61 @@ describe("commit details", () => {
         <ContextMenuHost />
       </>,
     );
-    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    // The merge's own two changes, then each parent's two under "Changes to <parent>".
+    expect(await screen.findByText("6 files")).toBeInTheDocument();
     expect(api.diff).toHaveBeenCalledWith("/repo", "p1", "merge");
+    expect(screen.getByText("Changes to p1")).toBeInTheDocument();
+    expect(screen.getByText("Changes to p2")).toBeInTheDocument();
     expect(screen.queryByText("c.ts")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "All Parents" }));
     fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Parent 2: p2" }));
     await waitFor(() => expect(api.diff).toHaveBeenLastCalledWith("/repo", "p2", "merge"));
+    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    expect(screen.queryByText("Changes to p1")).toBeNull();
+    expect(screen.getByText("Changes to p2")).toBeInTheDocument();
+  });
+
+  it("lists a merge's own changes above each parent's, like IDEA's Show Changes to Parents", async () => {
+    const merge = { ...c("merge", ["p1", "p2"]), repo: "/repo" };
+    const p2 = { ...c("p2", ["base"]), repo: "/repo", summary: "fix: pricing" };
+    api.diff.mockImplementation(async (_repo: string, from: string) => ({
+      status: "ok",
+      data:
+        from === "p1"
+          ? [
+              { path: "app/Posts.php", kind: "modified", oldPath: null, before: "p1", after: "merge" },
+              { path: "config/pricing.php", kind: "modified", oldPath: null, before: "p1", after: "merge" },
+            ]
+          : [{ path: "app/Posts.php", kind: "modified", oldPath: null, before: "p2", after: "merge" }],
+    }));
+    useGitLog.setState({ commits: [merge, p2], selected: commitKey(merge), selection: [commitKey(merge)] });
+    useLogOptions.setState({ changesFromParents: false, showOnlyAffected: false });
+    const view = render(<CommitDetails commits={[merge, p2]} />);
+    // Off: only the merge's own change.
+    expect(await screen.findByText("Posts.php")).toBeInTheDocument();
+    expect(screen.queryByText("pricing.php")).toBeNull();
+    expect(screen.queryByText(/^Changes to/)).toBeNull();
+    view.unmount();
+
+    useLogOptions.setState({ changesFromParents: true });
+    render(<CommitDetails commits={[merge, p2]} />);
+    expect(await screen.findByText("4 files")).toBeInTheDocument();
+    const rows = screen.getAllByRole("treeitem").map((r) => r.textContent ?? "");
+    const at = (text: string) => rows.findIndex((r) => r.includes(text));
+    expect(at("Posts.php")).toBeLessThan(at("Changes to p1"));
+    expect(at("Changes to p1")).toBeLessThan(at("Changes to p2 fix: pricing"));
+  });
+
+  it("says a merge without changes of its own has no merge conflicts", async () => {
+    const merge = { ...c("merge", ["p1", "p2"]), repo: "/repo" };
+    api.diff.mockImplementation(async (_repo: string, from: string) => ({
+      status: "ok",
+      data: [{ path: `${from}.ts`, kind: "modified", oldPath: null, before: from, after: "merge" }],
+    }));
+    useGitLog.setState({ commits: [merge], selected: commitKey(merge), selection: [commitKey(merge)] });
+    useLogOptions.setState({ changesFromParents: true, showOnlyAffected: false });
+    render(<CommitDetails commits={[merge]} />);
+    expect(await screen.findByText("No merge conflicts")).toBeInTheDocument();
+    expect(screen.getByText("2 files")).toBeInTheDocument();
   });
 });

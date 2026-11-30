@@ -8,7 +8,7 @@ use crate::state::AppState;
 use ide_command::desktop_command;
 use ide_core::{EventSink, IdeError, IdeResult};
 use ide_host::catalogue::TrustClass;
-use ide_host::rpc::{ChannelMessage, EventMessage, Invoke, ServerInfo};
+use ide_host::rpc::{ChannelMessage, EventMessage, Invoke, RemoteIdlePolicy, ServerInfo};
 use ide_jsonrpc::{Handler, Peer};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ use serde_json::Value;
 use specta::Type;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State, Window};
 
@@ -55,14 +57,23 @@ pub(crate) const SERVER_DIR: &str = ".openidea/server";
 /// File name of the server binary on every host.
 pub(crate) const SERVER_BIN: &str = "openidea-server";
 
+/// Canonical window key sent to the per-project `openidea-server` daemon, so
+/// reopening the project in another desktop window (`main` vs `project-1`)
+/// rebinds to the same open project and live terminal sessions on the server.
+const SERVER_WINDOW: &str = "main";
+
 /// Printed before a probe's answer: shell start-up files and `wsl.exe` may print first.
 pub(crate) const PROBE_MARK: &str = "__OPENIDEA_PROBE__";
 
 /// One remote window's connection.
 pub struct Connection {
     peer: Peer,
+    stopping: AtomicBool,
+    taken_over: Arc<AtomicBool>,
+    idle_policy: Option<RemoteIdlePolicy>,
     pub target: RemoteTarget,
     pub root: String,
+    pub display_name: String,
     pub host: String,
     /// The server's `std::env::consts::OS`: where the project's commands run.
     pub os: String,
@@ -118,6 +129,18 @@ pub struct Connections {
 }
 
 impl Connection {
+    pub(crate) fn snapshot(&self) -> RemoteSession {
+        RemoteSession {
+            target: self.target.clone(),
+            root: self.root.clone(),
+            host: self.host.clone(),
+            os: self.os.clone(),
+            commands: self.commands.clone(),
+            idle_policy: self.idle_policy,
+            taken_over: self.taken_over.load(Ordering::Acquire),
+        }
+    }
+
     /// Commands of a remote window that run on this machine follow this machine's decision about the
     /// remote project, never the server's: the server only answers for what runs there. A remote
     /// window always has a project, so only `Always` runs before it is trusted.
@@ -336,6 +359,8 @@ pub struct RemoteProject {
     pub host: String,
     pub server_version: String,
     pub os: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<RemoteIdlePolicy>,
     /// Commands routed to the server (the rest run locally).
     pub commands: Vec<String>,
     pub project: ide_host::ops::project::ProjectInfo,
@@ -346,6 +371,7 @@ struct ClientHandler {
     window: String,
     channels: Channels,
     connection: Arc<std::sync::OnceLock<std::sync::Weak<Connection>>>,
+    taken_over: Arc<AtomicBool>,
 }
 
 impl Handler for ClientHandler {
@@ -394,6 +420,10 @@ impl Handler for ClientHandler {
             AUTH_REQUEST, AuthRequest, SECRET_REQUEST, SECRET_WRITE, SecretRequest, SecretWrite,
         };
         match method {
+            ide_host::rpc::SESSION_REPLACED => {
+                self.taken_over.store(true, Ordering::Release);
+                Ok(Value::Null)
+            }
             // A remote plugin's request header needs a secret from this machine's keychain.
             SECRET_REQUEST => {
                 let r: SecretRequest =
@@ -442,6 +472,32 @@ fn unversioned_server_binary(data: &std::path::Path, os: &str, arch: &str) -> Op
     Some(data.join("server").join(format!("{os}-{arch}")).join("openidea-server")).filter(|p| p.is_file())
 }
 
+/// Whether the server binary at `path` names `version` anywhere: every build embeds its own
+/// version (`--version`), so a binary without it is certainly another version. The binary is
+/// for the remote platform, so it can't be asked here.
+fn mentions_version(path: &std::path::Path, version: &str) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| bytes.windows(version.len()).any(|w| w == version.as_bytes()))
+}
+
+/// Where release servers download from: the app's update source first (CNB or GitHub), and
+/// the updater key that signs them.
+fn server_release_source(state: &AppState) -> ide_tools::server::ReleaseSource {
+    ide_tools::server::ReleaseSource {
+        prefer_mirror: crate::updates::configured_source(state) == ide_core::updates::UpdateSource::Cnb,
+        updater_pubkey: updater_pubkey(),
+    }
+}
+
+/// `plugins.updater.pubkey` from tauri.conf.json.
+fn updater_pubkey() -> Option<String> {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).ok()?;
+        config.pointer("/plugins/updater/pubkey")?.as_str().map(str::to_owned).filter(|k| !k.is_empty())
+    })
+    .clone()
+}
+
 /// The release build of the server for `os`/`arch`, downloaded once into the data dir.
 async fn download_server(
     state: &AppState,
@@ -451,11 +507,20 @@ async fn download_server(
     progress: Arc<Progress>,
 ) -> IdeResult<std::path::PathBuf> {
     let (data, version, os, arch) = (state.local_data_dir.clone(), version.to_owned(), os.to_owned(), arch.to_owned());
+    let source = server_release_source(state);
     tokio::task::spawn_blocking(move || {
-        ide_tools::server::fetch(&data, &version, &os, &arch, &ide_core::CancellationToken::new(), &|e| match e {
-            ide_tools::InstallEvent::Line { text } => tracing::info!("openidea-server download: {text}"),
-            ide_tools::InstallEvent::Progress { fraction, .. } => progress(RemoteStage::Downloading, fraction),
-        })
+        ide_tools::server::fetch(
+            &data,
+            &version,
+            &os,
+            &arch,
+            &source,
+            &ide_core::CancellationToken::new(),
+            &|e| match e {
+                ide_tools::InstallEvent::Line { text } => tracing::info!("openidea-server download: {text}"),
+                ide_tools::InstallEvent::Progress { fraction, .. } => progress(RemoteStage::Downloading, fraction),
+            },
+        )
     })
     .await
     .map_err(|e| IdeError::internal(e.to_string()))?
@@ -484,8 +549,8 @@ fn server_path(path: &str) -> bool {
 
 /// What [`local_server`] settled on.
 pub(crate) enum LocalServer {
-    /// A server binary on this machine and its [`build_id`].
-    Binary(std::path::PathBuf, String),
+    /// A server binary on this machine. Release downloads may have a reusable archive.
+    Binary { path: std::path::PathBuf, build: String, release_hash: Option<blake3::Hash> },
     /// No binary available (offline): this build of the version already on the host.
     Installed(String),
 }
@@ -501,10 +566,10 @@ pub(crate) async fn local_server(
 ) -> IdeResult<LocalServer> {
     // This version's server: this build, or the release download (kept per version, so an
     // upgraded app never reuses an older one).
-    let local = match local_server_binary(os, arch) {
-        Some(local) => local,
+    let (local, release) = match local_server_binary(os, arch) {
+        Some(local) => (local, false),
         None => match download_server(state, version, os, arch, progress).await {
-            Ok(local) => local,
+            Ok(local) => (local, true),
             // Offline: any build of this version already on the host will do, then a server put
             // in the old unversioned place by hand.
             Err(e) => {
@@ -512,13 +577,22 @@ pub(crate) async fn local_server(
                     return Ok(LocalServer::Installed(bin.clone()));
                 }
                 match unversioned_server_binary(&state.local_data_dir, os, arch) {
+                    // A server of another version fails the handshake with a bare EOF (#5742).
+                    Some(local) if !mentions_version(&local, version) => {
+                        return Err(IdeError::unavailable(format!(
+                            "no openidea-server {version} for {os}-{arch} ({}), and {} is another version. Delete it, \
+                             or replace it with openidea-server-{os}-{arch}.gz from the {version} release, unpacked",
+                            e.message,
+                            local.display()
+                        )));
+                    }
                     Some(local) => {
                         tracing::warn!(
                             "no openidea-server {version} for {os}-{arch} ({}); using {}, which may be another version",
                             e.message,
                             local.display()
                         );
-                        local
+                        (local, false)
                     }
                     None => {
                         return Err(IdeError::unavailable(format!(
@@ -535,13 +609,14 @@ pub(crate) async fn local_server(
         },
     };
     // One folder per build, so a rebuilt server of the same version is installed again.
-    let build = tokio::task::spawn_blocking({
+    let hash = tokio::task::spawn_blocking({
         let local = local.clone();
-        move || build_id(&local)
+        move || binary_hash(&local)
     })
     .await
     .map_err(|e| IdeError::internal(e.to_string()))??;
-    Ok(LocalServer::Binary(local, build))
+    let build = hash.to_hex()[..16].to_owned();
+    Ok(LocalServer::Binary { path: local, build, release_hash: release.then_some(hash) })
 }
 
 /// Makes sure this version of the server is installed on the host; returns its path.
@@ -558,10 +633,11 @@ async fn ensure_server(state: &AppState, session: &ide_ssh::Session, progress: A
     let mut lines = probe.lines().map(str::trim).filter(|l| !l.is_empty());
     let (os, arch) = platform(lines.next().unwrap_or_default());
     let installed: Vec<String> = lines.map(str::to_owned).collect();
-    let (local, build) = match local_server(state, version, &os, &arch, &installed, progress.clone()).await? {
-        LocalServer::Installed(bin) => return Ok(bin),
-        LocalServer::Binary(local, build) => (local, build),
-    };
+    let (local, build, release_hash) =
+        match local_server(state, version, &os, &arch, &installed, progress.clone()).await? {
+            LocalServer::Installed(bin) => return Ok(bin),
+            LocalServer::Binary { path, build, release_hash } => (path, build, release_hash),
+        };
     if let Some(bin) = installed.iter().find(|b| b.ends_with(&format!("/{build}/openidea-server"))) {
         return Ok(bin.to_string());
     }
@@ -578,9 +654,20 @@ async fn ensure_server(state: &AppState, session: &ide_ssh::Session, progress: A
     );
     let started = std::time::Instant::now();
     progress(RemoteStage::Uploading, Some(0.0));
-    session
-        .put_with_progress(&tmp, &tokio::fs::read(&local).await?, &|f| progress(RemoteStage::Uploading, Some(f)))
-        .await?;
+    let archive = if let Some(hash) = release_hash {
+        let local = local.clone();
+        tokio::task::spawn_blocking(move || ide_tools::server::matching_archive(&local, hash))
+            .await
+            .map_err(|e| IdeError::internal(e.to_string()))?
+    } else {
+        None
+    };
+    let report = |f| progress(RemoteStage::Uploading, Some(f));
+    if let Some(archive) = archive {
+        session.put_gzip_with_progress(&tmp, &archive, &report).await?;
+    } else {
+        session.put_with_progress(&tmp, &tokio::fs::read(&local).await?, &report).await?;
+    }
     tracing::info!("installed openidea-server on {} in {:?}", session.label(), started.elapsed());
     let q = ide_ssh::shell::quote;
     // Older builds of this version go (a running one keeps its open file).
@@ -600,21 +687,21 @@ async fn ensure_server(state: &AppState, session: &ide_ssh::Session, progress: A
     Ok(remote_bin)
 }
 
-/// A short content hash of the server binary (cached per path, size and time).
-fn build_id(path: &std::path::Path) -> IdeResult<String> {
-    static CACHE: Mutex<Option<(std::path::PathBuf, u64, std::time::SystemTime, String)>> = Mutex::new(None);
+/// The content hash of the server binary (cached per path, size and time).
+fn binary_hash(path: &std::path::Path) -> IdeResult<blake3::Hash> {
+    static CACHE: Mutex<Option<(std::path::PathBuf, u64, std::time::SystemTime, blake3::Hash)>> = Mutex::new(None);
     let meta = std::fs::metadata(path)?;
     let modified = meta.modified()?;
-    if let Some((p, len, time, id)) = &*CACHE.lock()
+    if let Some((p, len, time, hash)) = &*CACHE.lock()
         && p == path
         && *len == meta.len()
         && *time == modified
     {
-        return Ok(id.clone());
+        return Ok(*hash);
     }
-    let id = blake3::hash(&std::fs::read(path)?).to_hex()[..16].to_owned();
-    *CACHE.lock() = Some((path.to_path_buf(), meta.len(), modified, id.clone()));
-    Ok(id)
+    let hash = blake3::Hasher::new().update_reader(std::fs::File::open(path)?)?.finalize();
+    *CACHE.lock() = Some((path.to_path_buf(), meta.len(), modified, hash));
+    Ok(hash)
 }
 
 /// File › Remote Development: opens `path` on `target` (an SSH host, a WSL distribution, or a
@@ -628,6 +715,7 @@ pub async fn remote_connect(
     state: State<'_, AppState>,
     target: RemoteTarget,
     mut path: String,
+    replace: bool,
     on_progress: Channel<RemoteProgress>,
 ) -> IdeResult<RemoteProject> {
     let progress: Arc<Progress> = Arc::new(move |stage, fraction| {
@@ -640,11 +728,13 @@ pub async fn remote_connect(
     let attempt = state.remote_dev.begin(&label);
     let channels: Channels = Arc::default();
     let connection_slot: Arc<std::sync::OnceLock<std::sync::Weak<Connection>>> = Arc::default();
+    let taken_over = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(ClientHandler {
         app: window.app_handle().clone(),
         window: label.clone(),
         channels: channels.clone(),
         connection: connection_slot.clone(),
+        taken_over: taken_over.clone(),
     });
     let tail = crate::remote_wsl::Tail::default();
     let mut exec = None;
@@ -654,22 +744,35 @@ pub async fn remote_connect(
             let session = state.ssh.session(id).await?;
             let bin = ensure_server(&state, &session, progress.clone()).await?;
             progress(RemoteStage::Starting, None);
+            let attach_arg = if path.trim().is_empty() { "~" } else { path.trim() };
             let stream = session
-                .exec_stream(&format!("{} --stdio", ide_ssh::shell::tilde_quote(&bin)))
+                .exec_stream(&format!(
+                    "{} --attach {}{} 2>&1",
+                    ide_ssh::shell::tilde_quote(&bin),
+                    ide_ssh::shell::quote(attach_arg),
+                    if replace { " --replace" } else { "" },
+                ))
                 .await
                 .map_err(|e| IdeError::unavailable(format!("cannot start openidea-server: {e}")))?;
             let (reader, writer) = tokio::io::split(stream);
-            (Peer::connect(reader, writer, handler), Some(session), config.label(), config.label())
+            let output = tail.clone();
+            (
+                Peer::connect_with_output(reader, writer, handler, move |line| output.push(line)),
+                Some(session),
+                config.label(),
+                config.label(),
+            )
         }
         RemoteTarget::Wsl { distro } => {
             let bin = crate::remote_wsl::ensure_server(&state, distro, progress.clone()).await?;
             progress(RemoteStage::Starting, None);
-            let peer = crate::remote_wsl::spawn(distro, &bin, handler, &tail)?;
+            let attach_arg = if path.trim().is_empty() { "~" } else { path.trim() };
+            let peer = crate::remote_wsl::spawn(distro, &bin, attach_arg, replace, handler, &tail)?;
             (peer, None, distro.clone(), format!("WSL: {distro}"))
         }
         RemoteTarget::DevContainer { folder, config } => {
             let (peer, root, run) =
-                crate::remote_container::connect(&state, folder, config, handler, &tail, &progress).await?;
+                crate::remote_container::connect(&state, folder, config, replace, handler, &tail, &progress).await?;
             path = root;
             exec = Some(Arc::new(run));
             let name = std::path::Path::new(folder)
@@ -681,6 +784,11 @@ pub async fn remote_connect(
     // A server that dies on start-up says why on stderr (`wsl.exe` prints its own errors too).
     let with_output = |e: IdeError| match tail.text() {
         t if t.is_empty() => e,
+        // Another build's backend holds the project: the window offers to stop it (#6119).
+        t if t.contains(ide_host::rpc::OTHER_BUILD_BUSY) => IdeError {
+            data: Some(ide_core::error::ErrorData::RemoteBackendBusy),
+            ..IdeError::unavailable(ide_host::rpc::OTHER_BUILD_BUSY)
+        },
         t => IdeError::unavailable(format!("{}: {t}", e.message)),
     };
     let info: ServerInfo = peer
@@ -711,7 +819,8 @@ pub async fn remote_connect(
         path.trim().to_owned()
     };
     progress(RemoteStage::Opening, None);
-    let call = Invoke { window: label.clone(), cmd: "open_project".into(), args: serde_json::json!({ "path": root }) };
+    let call =
+        Invoke { window: SERVER_WINDOW.into(), cmd: "open_project".into(), args: serde_json::json!({ "path": root }) };
     let project: ide_host::ops::project::ProjectInfo =
         peer.request("invoke", call, None).await.map_err(ide_host::rpc::error_from_reply)?;
     // As the server resolved it (symlinks, a trailing `/`): the frontend compares it with the project's.
@@ -722,8 +831,12 @@ pub async fn remote_connect(
     let _ = window.set_title(&format!("{} [{title_tag}]", project.display_name));
     let connection = Arc::new(Connection {
         peer,
+        stopping: AtomicBool::new(false),
+        taken_over: taken_over.clone(),
+        idle_policy: info.idle_policy,
         target: target.clone(),
         root: root.clone(),
+        display_name: project.display_name.clone(),
         host: host.clone(),
         os: info.os.clone(),
         server_version: info.version.clone(),
@@ -747,6 +860,7 @@ pub async fn remote_connect(
     }
     state.host.close_project(&label);
     state.host.mcp_reports.set_remote(&label, std::path::PathBuf::from(&connection.root));
+    crate::window_groups::notify_changed(window.app_handle());
     let weak = Arc::downgrade(&connection);
     let peer = connection.peer.clone();
     let auth_plugins = state.plugins.clone();
@@ -754,16 +868,22 @@ pub async fn remote_connect(
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn(async move {
         peer.closed().await;
-        auth_plugins.forget_remote_loopbacks(&auth_window);
+        let current = app.state::<AppState>().remote_dev.get(&auth_window);
+        if current.is_none() {
+            auth_plugins.forget_remote_loopbacks(&auth_window);
+        }
         let Some(connection) = weak.upgrade() else { return };
         connection.forwards.lock().clear();
         // Still the window's connection: not a disconnect or a replacement, so the window learns
         // its project is unreachable instead of failing every command with "connection closed".
-        let current = app.state::<AppState>().remote_dev.get(&auth_window);
         if current.is_some_and(|c| Arc::ptr_eq(&c, &connection)) {
-            tracing::warn!("{}: the connection to openidea-server was lost", connection.host);
-            TauriSink { app, window: Some(auth_window) }
-                .emit(ide_core::IdeEvent::RemoteConnectionLost { host: connection.host.clone() });
+            auth_plugins.forget_remote_loopbacks(&auth_window);
+            if !connection.stopping.load(Ordering::Acquire) || taken_over.load(Ordering::Acquire) {
+                let taken_over = taken_over.load(Ordering::Acquire);
+                tracing::info!(host = connection.host, taken_over, "remote backend disconnected");
+                TauriSink { app, window: Some(auth_window) }
+                    .emit(ide_core::IdeEvent::RemoteConnectionLost { host: connection.host.clone(), taken_over });
+            }
         }
     });
     let plugins = state.plugins.clone();
@@ -774,16 +894,25 @@ pub async fn remote_connect(
     if let Err(error) = crate::window_groups::persist(window.app_handle()).await {
         tracing::warn!(%error, "cannot save window session after opening remote project");
     }
-    Ok(RemoteProject { target, root, host, server_version: info.version, os: info.os, commands, project })
+    Ok(RemoteProject {
+        target,
+        root,
+        host,
+        server_version: info.version,
+        os: info.os,
+        idle_policy: info.idle_policy,
+        commands,
+        project,
+    })
 }
 
 /// Sends the desktop's plugin languages, with the programs granted to them, to
 /// the window's server: `Workspace` contributions take effect where the project
 /// is. A server without the command answers an error, which is logged.
-pub async fn sync_plugin_languages(plugins: &ide_host::plugins::PluginHost, c: &Connection, window: &str) {
+pub async fn sync_plugin_languages(plugins: &ide_host::plugins::PluginHost, c: &Connection, _window: &str) {
     use ide_host::plugins::remote::{SYNC_COMMAND, SyncReport};
     let call = Invoke {
-        window: window.to_owned(),
+        window: SERVER_WINDOW.to_owned(),
         cmd: SYNC_COMMAND.into(),
         args: serde_json::json!({ "languages": plugins.remote_languages() }),
     };
@@ -803,12 +932,12 @@ pub async fn sync_plugin_languages(plugins: &ide_host::plugins::PluginHost, c: &
 /// Sends the desktop's live code plugins to the window's server, which runs
 /// them next to the project: digests and grants first,
 /// then the files of the packages the server lacks, one per request.
-pub async fn sync_plugin_packages(plugins: &Arc<ide_host::plugins::PluginHost>, c: &Connection, window: &str) {
+pub async fn sync_plugin_packages(plugins: &Arc<ide_host::plugins::PluginHost>, c: &Connection, _window: &str) {
     use ide_host::plugins::remote_host::{PackageSyncReport, SYNC_PACKAGES};
     let host = plugins.clone();
     let Ok(packages) = tauri::async_runtime::spawn_blocking(move || host.remote_packages()).await else { return };
     let sync = |files: serde_json::Value| Invoke {
-        window: window.to_owned(),
+        window: SERVER_WINDOW.to_owned(),
         cmd: SYNC_PACKAGES.into(),
         args: serde_json::json!({ "packages": packages, "files": files }),
     };
@@ -854,6 +983,10 @@ pub struct RemoteSession {
     /// `linux`, `macos` or `windows`: the OS the project's commands run on.
     pub os: String,
     pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<RemoteIdlePolicy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_over: bool,
 }
 
 /// The remote session of this window (a settings window: its parent's), if any.
@@ -862,13 +995,7 @@ pub struct RemoteSession {
 #[specta::specta]
 pub fn remote_current(window: Window, state: State<'_, AppState>) -> Option<RemoteSession> {
     let c = state.remote_dev.get(AppState::owner_window(window.label()))?;
-    Some(RemoteSession {
-        target: c.target.clone(),
-        root: c.root.clone(),
-        host: c.host.clone(),
-        os: c.os.clone(),
-        commands: c.commands.clone(),
-    })
+    Some(c.snapshot())
 }
 
 /// This machine's trust decision for the window's remote project (see [`Connection::authorize`]).
@@ -891,7 +1018,16 @@ pub fn remote_trust_status(window: Window, state: State<'_, AppState>) -> IdeRes
 #[specta::specta]
 pub fn remote_trust_set(window: Window, state: State<'_, AppState>, trusted: bool) -> IdeResult<()> {
     let c = connection(&window, &state)?;
-    state.host.trust.decide_remote(&c.location(), trusted)
+    state.host.trust.decide_remote(&c.location(), trusted)?;
+    if trusted {
+        let plugins = state.plugins.clone();
+        let label = AppState::owner_window(window.label()).to_owned();
+        tauri::async_runtime::spawn(async move {
+            sync_plugin_languages(&plugins, &c, &label).await;
+            sync_plugin_packages(&plugins, &c, &label).await;
+        });
+    }
+    Ok(())
 }
 
 /// A port of the remote host reachable on this machine at `localhost:local_port`.
@@ -1095,6 +1231,44 @@ pub async fn remote_stop_forwarding(
 pub fn remote_disconnect(window: Window, state: State<'_, AppState>) {
     state.host.mcp_reports.remove_remote(AppState::owner_window(window.label()));
     state.remote_dev.disconnect(AppState::owner_window(window.label()));
+    crate::window_groups::notify_changed(window.app_handle());
+}
+
+/// Stops the persistent `openidea-server` daemon for this window's remote project,
+/// terminating its terminals, runs, language servers and agent sessions, then disconnects.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn remote_stop_backend(window: Window, state: State<'_, AppState>) -> IdeResult<()> {
+    let label = AppState::owner_window(window.label()).to_owned();
+    let c = connection(&window, &state)?;
+    if c.stopping.swap(true, Ordering::AcqRel) {
+        return Err(IdeError::unavailable("The remote backend is already stopping"));
+    }
+    let result: IdeResult<()> = async {
+        tokio::time::timeout(Duration::from_secs(10), c.peer.request::<_, Value>("shutdown", Value::Null, None))
+            .await
+            .map_err(|_| IdeError::unavailable("The remote backend did not respond to the shutdown request"))?
+            .map_err(ide_host::rpc::error_from_reply)?;
+        tokio::time::timeout(ide_host::rpc::SHUTDOWN_TIMEOUT, c.peer.closed())
+            .await
+            .map_err(|_| IdeError::unavailable("Timed out waiting for the remote backend to stop"))?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        c.stopping.store(false, Ordering::Release);
+    }
+    result?;
+    {
+        let mut connections = state.remote_dev.windows.lock();
+        if connections.get(&label).is_some_and(|current| Arc::ptr_eq(current, &c)) {
+            connections.remove(&label);
+            state.host.mcp_reports.remove_remote(&label);
+        }
+    }
+    crate::window_groups::notify_changed(window.app_handle());
+    Ok(())
 }
 
 /// Runs a command on the window's remote server; `args` and the result are JSON
@@ -1125,6 +1299,8 @@ pub async fn remote_invoke(
                 c.channels.lock().insert(own, (on_channel.clone(), id));
                 if (batch_execution && name == "onProgress")
                     || (cmd == "vcs_watch_commit_messages" && name == "onMessages")
+                    || cmd.starts_with("docker_")
+                    || cmd.starts_with("gh_")
                 {
                     finite_channel = Some(own);
                 }
@@ -1150,7 +1326,7 @@ pub async fn remote_invoke(
         None
     };
     let web_url = cmd == "web_url";
-    let call = Invoke { window: label, cmd, args };
+    let call = Invoke { window: SERVER_WINDOW.into(), cmd, args };
     let reply = invoke_reply(&c.peer, call, std::time::Duration::from_secs(30)).await;
     // These commands finish streaming before their reply. Other commands may retain their channels.
     if let Some(id) = finite_channel {
@@ -1296,6 +1472,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn servers_verify_against_the_updater_key_from_the_app_config() {
+        use base64::Engine as _;
+        let key = updater_pubkey().expect("tauri.conf.json has plugins.updater.pubkey");
+        let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(key).unwrap()).unwrap();
+        assert!(text.starts_with("untrusted comment: minisign public key"), "{text}");
+    }
+
+    #[test]
+    fn a_hand_placed_server_of_another_version_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("openidea-server");
+        std::fs::write(&bin, b"\x7fELF...openidea-server 0.1.43 (protocol 2)...").unwrap();
+        assert!(mentions_version(&bin, "0.1.43"));
+        assert!(!mentions_version(&bin, "0.1.51"));
+        assert!(!mentions_version(&dir.path().join("missing"), "0.1.51"));
+    }
+
+    #[test]
     fn remote_locations_round_trip_like_the_frontend() {
         let cases = [
             (RemoteTarget::Wsl { distro: "Ubuntu-24.04".into() }, "/home/me/app", "wsl://Ubuntu-24.04/home/me/app"),
@@ -1393,6 +1587,7 @@ mod tests {
                 settings: Default::default(),
                 workspace: None,
                 unity: None,
+                unreal: None,
             })
             .unwrap())
         }
@@ -1406,8 +1601,12 @@ mod tests {
         std::mem::forget(Peer::connect(reader, writer, Arc::new(TrustingServer)));
         Connection {
             peer,
+            stopping: AtomicBool::new(false),
+            taken_over: Arc::default(),
+            idle_policy: None,
             target,
             root: root.into(),
+            display_name: "app".into(),
             host: "host".into(),
             os: "linux".into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
@@ -1506,6 +1705,7 @@ ide_command::desktop_domain!(
     remote_forwarded_ports,
     remote_import_local,
     remote_invoke,
+    remote_stop_backend,
     remote_stop_forwarding,
     remote_trust_set,
     remote_trust_status,

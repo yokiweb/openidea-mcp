@@ -10,7 +10,7 @@ import { tx, txPart, txTemplate } from "@/platform/i18n";
 import { AnsiStream, stripAnsi, type Span } from "@/ui/ansi";
 import { call, commands, IpcError, isCancelled, nextRequestId } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
-import { attachDocument, editorsFor } from "@/editor/api";
+import { attachDocument, editorsFor, type TextEditorHandle } from "@/editor/api";
 import {
   maybeEditorService,
   notifications,
@@ -188,6 +188,9 @@ const REMOTE_TITLE: Record<RemoteOp["op"], [string, string]> = {
   pull: ["Updating project", "Update"],
   updateProjectBranch: ["Updating project", "Update"],
   updateSubmodule: ["Updating project", "Update"],
+  pullLfs: ["Pulling LFS objects", "Pull LFS Objects"],
+  initSubmodules: ["Initializing submodules", "Initialize Submodules"],
+  syncSubmodules: ["Syncing submodule URLs", "Sync Submodule URLs"],
   resetToUpstream: ["Updating project", "Update"],
   pullFrom: ["Pulling", "Pull"],
   push: ["Pushing", "Push"],
@@ -400,10 +403,17 @@ export async function runRemoteRound<Op extends RemoteOp>(
                   ? "pull"
                   : op.op === "updateSubmodule"
                     ? "submodule update"
-                    : op.op;
+                    : op.op === "initSubmodules"
+                      ? "submodule update --init --recursive"
+                      : op.op === "syncSubmodules"
+                        ? "submodule sync --recursive"
+                        : op.op === "pullLfs"
+                          ? "lfs pull"
+                          : op.op;
       const description = target.detail ?? name ?? detail;
       logConsole("cmd", `git ${command}${description ? ` (${description})` : ""}`);
       if ((op.op === "updateProjectBranch" || (op.op === "pull" && !op.expectedBranch)) && targets.length > 1) {
+        // oxlint-disable-next-line no-await-in-loop -- this check decides whether this target is skipped before the next command
         const info = await call(commands.vcsBranchInfo(repo)).catch(() => null);
         if (info && (!info.head || !info.upstream)) {
           logConsole("info", info.head ? "No upstream branch, skipped" : "Detached HEAD, skipped");
@@ -412,6 +422,7 @@ export async function runRemoteRound<Op extends RemoteOp>(
       }
       try {
         if (target.requireCurrentBranch) {
+          // oxlint-disable-next-line no-await-in-loop -- the detached-HEAD check must settle before this pull is attempted
           const info = await call(commands.vcsBranchInfo(repo));
           if (!info.head) {
             detached++;
@@ -419,6 +430,7 @@ export async function runRemoteRound<Op extends RemoteOp>(
             continue;
           }
         }
+        // oxlint-disable-next-line no-await-in-loop -- the "before" tip must be read before the remote command changes it
         const before = isUpdate(op) ? await publishedTip(repo, op) : null;
         // Older remote hosts return no push report. Only compare with a known upstream.
         let legacyPush: string | null = null;
@@ -428,6 +440,7 @@ export async function runRemoteRound<Op extends RemoteOp>(
           op.op === "forcePushRejected" ||
           (op.op === "pushBranch" && !op.target && !op.remote)
         ) {
+          // oxlint-disable-next-line no-await-in-loop -- the upstream info is read before pushing so the fallback report is known
           const info = await call(commands.vcsBranchInfo(repo)).catch(() => null);
           const selection = op.op === "pushSelected" ? op.selection : null;
           const same =
@@ -440,6 +453,7 @@ export async function runRemoteRound<Op extends RemoteOp>(
         if (cancelRequested || useProject.getState().project !== project) break;
         const remoteOp =
           op.op === "fetchRemote" || (op.op === "fetch" && !op.background) ? { ...op, report: true } : op;
+        // oxlint-disable-next-line no-await-in-loop -- remote commands share one request/channel and run in repository order
         const report = await call(commands.vcsRemote(repo, request, remoteOp, channel, shelfBatch.id));
         if (report && "remotes" in report) {
           hasFetchReport = true;
@@ -456,7 +470,11 @@ export async function runRemoteRound<Op extends RemoteOp>(
           const fallback = op.op === "pushTag" ? tx`Pushed tag ${op.tag} to ${op.remote}` : tx("Push successful");
           recordPush(root, [legacyPush ?? fallback]);
         }
-        if (pushedTarget) await rememberTarget();
+        if (pushedTarget) {
+          // oxlint-disable-next-line no-await-in-loop -- upstream bookkeeping must finish before the post-push tip is read
+          await rememberTarget();
+        }
+        // oxlint-disable-next-line no-await-in-loop -- the "after" tip is read only after this repository's remote operation completes
         const after = before ? await publishedTip(repo, op) : null;
         if (before && after && before !== after) updated.push({ repo, from: before, to: after });
       } catch (e) {
@@ -475,6 +493,7 @@ export async function runRemoteRound<Op extends RemoteOp>(
               (ref) => ref.reference === `refs/heads/${pushedTarget.target}` && ref.status !== "deleted",
             )
           ) {
+            // oxlint-disable-next-line no-await-in-loop -- the push retry's upstream bookkeeping must finish in this iteration
             await rememberTarget();
           }
         }
@@ -651,6 +670,7 @@ export async function runBranchUpdates(
       if (cancelled || useProject.getState().project !== project) break;
       logConsole("cmd", `git update ${names.join(" ")}${repo && branches.size > 1 ? ` (${repoName(repo)})` : ""}`);
       try {
+        // oxlint-disable-next-line no-await-in-loop -- branch updates share one request/channel and cancellation, so repositories run in turn
         const updates = await call(commands.vcsUpdateBranches(repo, request, [...names], channel, null));
         results.push(...updates.map((u) => ({ ...u, repo })));
       } catch (error) {
@@ -995,34 +1015,32 @@ const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Applies edits (in the coordinates of `readWorkingText(path)`) to a working
- * file: through the open editor (one undoable transaction) or, when the file
- * isn't open, through a transient backend document that is saved.
+ * file through its open editor, as one undoable transaction.
  */
-export async function applyFileEdits(path: string, edits: TextEdit[], opts: { save?: boolean; exact?: boolean } = {}) {
-  const editor = editorsFor(path)[0];
-  if (editor) {
-    editor.view.dispatch({ changes: edits, userEvent: "input.vcs", scrollIntoView: true });
-    if (opts.save) {
-      if (opts.exact) await saveExactText(path);
-      else {
-        // Let editor/core sync the change to the backend before saving.
-        await tick(60);
-        await maybeEditorService()?.saveAll();
-      }
+async function applyEditorEdits(
+  editor: TextEditorHandle,
+  edits: TextEdit[],
+  opts: { save?: boolean; exact?: boolean },
+) {
+  const path = editor.ctx.path;
+  editor.view.dispatch({ changes: edits, userEvent: "input.vcs", scrollIntoView: true });
+  if (opts.save) {
+    if (opts.exact) await saveExactText(path);
+    else {
+      // Let editor/core sync the change to the backend before saving.
+      await tick(60);
+      await maybeEditorService()?.saveAll();
     }
-    return;
-  }
-  const info = await call(commands.docOpen(path));
-  try {
-    await call(commands.docEdit(info.id, info.version, { changes: [...edits].sort((a, b) => a.from - b.from) }));
-    await call(commands.docSave(info.id));
-  } finally {
-    void commands.docClose(info.id);
   }
 }
 
-/** Replaces the whole content of a working file. */
+/**
+ * Replaces the whole content of a working file: through its open editor or, when no editor view
+ * shows it, through its document, saved as is.
+ */
 export async function writeFileText(path: string, text: string, opts: { save?: boolean; exact?: boolean } = {}) {
+  const editor = editorsFor(path)[0];
+  if (!editor) return writeDocumentText(path, text);
   const current = (await readWorkingText(path)) ?? "";
   if (current === text) {
     if (opts.save) {
@@ -1031,7 +1049,24 @@ export async function writeFileText(path: string, text: string, opts: { save?: b
     }
     return;
   }
-  await applyFileEdits(path, [{ from: 0, to: current.length, insert: text }], opts);
+  await applyEditorEdits(editor, [{ from: 0, to: current.length, insert: text }], opts);
+}
+
+/**
+ * A tab in the background of its pane has no editor view but keeps the document: edit through
+ * the document so that tab shows the text too (a `doc_edit` through another reference to the
+ * backend document reaches no open view).
+ */
+async function writeDocumentText(path: string, text: string) {
+  const document = await attachDocument(path);
+  try {
+    if (document.readOnly) throw new Error(tx("File is read-only"));
+    const current = document.text();
+    if (current !== text) document.edit({ from: 0, to: current.length, insert: text }, "input.vcs");
+    await document.save({ exact: true });
+  } finally {
+    document.release();
+  }
 }
 
 /** Merge results keep their text even when the file is also shown in an editor tab. */

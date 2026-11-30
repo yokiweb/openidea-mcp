@@ -83,8 +83,12 @@ async fn resolve_java_command(host: &Host, window: &str, config: &RunConfig) -> 
             window,
             std::path::PathBuf::from(module),
             test,
+            // MCP 启动的是普通服务，不走 java-debug 的调试构建路径。
+            false,
             ide_run::BuildPolicy::default(),
             request,
+            // 构建事件不流式回传 MCP 客户端；此处只需要解析出的 classpath。
+            crate::ops::Channel::new(|_| {}),
         )
             .await
             .map_err(err)?;

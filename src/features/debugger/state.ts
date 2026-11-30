@@ -3,6 +3,7 @@
  * (threads, frames, locals) after each stop.
  */
 import { tx } from "@/platform/i18n";
+import { logError } from "@/platform/errorLog";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { executeAction, getAction } from "@/platform/actions";
 import { create } from "zustand";
@@ -20,6 +21,7 @@ import {
   type LaunchConfig,
   type RunId,
   type RunConfig,
+  type Scope,
   type StackFrame,
   type ThreadInfo,
   type Variable,
@@ -56,6 +58,7 @@ import { missingAdapter } from "./missingAdapter";
 import { startFailureMessage } from "./startFailure";
 import { evaluateWithImports, forgetImports } from "./classImports";
 import { JAVA_ADAPTER } from "./java";
+import { listensAgain, reconnects, remoteWaitingNote } from "./remote";
 import { isTracing, markTraceStop } from "./streams/streamStore";
 
 export type SessionStatus = "starting" | "running" | "paused" | "stopping" | "terminated";
@@ -96,6 +99,8 @@ export interface DebugSession {
   threads: ThreadInfo[];
   selectedThread: number | null;
   frames: StackFrame[];
+  /** Why the selected thread's frames could not be loaded (Threads & Variables offers a retry). */
+  framesError?: string | null;
   selectedFrame: number | null;
   /** Breakpoint hits in this session. */
   hits: number;
@@ -138,6 +143,8 @@ interface DebugState {
   /** Session shown in the Debug tool window / title bar. */
   active: DebugSessionId | null;
   console: Record<number, ConsoleLine[]>;
+  /** Lines of a session's console dropped from the front, as the Run console counts them. */
+  consoleDropped: Record<number, number>;
   watches: string[];
   /** Incremented on every stop; views re-pull data when it changes. */
   stopSeq: number;
@@ -152,6 +159,7 @@ export const useDebug = create<DebugState>(() => ({
   sessions: {},
   active: null,
   console: {},
+  consoleDropped: {},
   watches: [],
   stopSeq: 0,
   variablesEpoch: 0,
@@ -207,6 +215,14 @@ export const useExecutionPoint = create<ExecutionPoint>(() => ({
 
 /** Console buffer: at most this many physical lines per session. */
 const MAX_CONSOLE_LINES = 50_000;
+/** Longer lines are broken up, as in the Run console, so one blob can't stall rendering. */
+export const MAX_LINE_LENGTH = 8_000;
+/**
+ * Output of one session waiting for the next frame, in characters. A program printing faster
+ * than the console parses keeps only the newest output (the rest would be trimmed anyway), so
+ * the backlog and each frame's work stay bounded instead of growing with the flood.
+ */
+const MAX_PENDING_CHARS = 4 * 1024 * 1024;
 let lineSeq = 0;
 /** ANSI state per session and output category (a colour can span several output events). */
 const ansiStreams = new Map<DebugSessionId, Map<string, AnsiStream>>();
@@ -219,6 +235,8 @@ interface PendingOutput {
 }
 const pendingOutput: PendingOutput[] = [];
 let outputFlushHandle: { raf: number; timeout: number } | null = null;
+/** When the console last showed queued output (`performance.now()`). */
+let lastOutputFlush = -Infinity;
 
 function cancelOutputFlush() {
   if (!outputFlushHandle) return;
@@ -343,23 +361,47 @@ function ownSession(id: DebugSessionId, event: DebugEvent): DebugSession | null 
   // of a forgotten session, though its id may be one (another backend numbers from 1 again).
   if (owned.has(id) && event.kind !== "started") return null;
   if (event.kind === "started" && event.parent != null) {
-    if (!st.sessions[event.parent]) return null;
-    return adoptSession(id, { name: event.name, adapter: event.adapter, parent: event.parent });
+    const parent = st.sessions[event.parent];
+    if (!parent) return null;
+    const child = adoptSession(id, { name: event.name, adapter: event.adapter, parent: event.parent });
+    // A process attached again after its restart takes the finished one's place (one tab, its output kept).
+    if (reconnects(rootOf(parent).runConfig))
+      for (const s of Object.values(st.sessions)) {
+        if (s.parent !== event.parent || isLive(s)) continue;
+        flushConsoleOutput();
+        useDebug.setState((cur) => ({
+          console: { ...cur.console, [id]: [...(cur.console[s.id] ?? []), ...(cur.console[id] ?? [])] },
+        }));
+        removeSession(s.id);
+      }
+    return child;
   }
   if (pendingStarts === 0) return null;
   provisional.add(id);
   // The new root session takes the tab it replaces now, not once `debugStart` returns.
   const replaced = pendingReplacements[0];
-  const slot = replaced ? { tabOrder: replaced.tabOrder, pinned: replaced.pinned } : {};
+  // A Python Debug Server's `debugStart` returns once a program connects: until then it is starting.
+  // The start this session belongs to (by name): a server still waiting must not lend its configuration.
+  const at = event.kind === "started" ? pendingConfigs.findIndex((c) => c.name === event.name) : -1;
+  const rc = at >= 0 ? pendingConfigs.splice(at, 1)[0]!.runConfig : undefined;
+  const waiting = listensAgain(rc) ? { runConfig: rc, status: "starting" as const } : {};
+  const slot = { ...waiting, ...(replaced ? { tabOrder: replaced.tabOrder, pinned: replaced.pinned } : {}) };
   const s =
     event.kind === "started"
       ? adoptSession(id, { name: event.name, adapter: event.adapter, ...slot })
       : adoptSession(id, slot);
   if (replaced) {
+    // Listening again for the next program keeps the output of the previous ones.
+    const previous = replaced.session;
+    if (waiting.runConfig && previous != null)
+      useDebug.setState((cur) => ({
+        console: { ...cur.console, [id]: [...(cur.console[previous] ?? []), ...(cur.console[id] ?? [])] },
+      }));
     takeReplacement(replaced);
     useDebug.setState({ active: id });
     publishContext();
   }
+  if (waiting.runConfig) appendConsole(id, "system", `${remoteWaitingNote(rc, false, true)}\n`);
   return s;
 }
 
@@ -404,6 +446,8 @@ interface ReplacedTab {
 
 /** Finished tabs whose starting replacements have no session yet, oldest start first. */
 const pendingReplacements: ReplacedTab[] = [];
+/** The run configurations of starts in flight, oldest first. */
+const pendingConfigs: { name: string; runConfig?: RunConfig }[] = [];
 
 /** The new session is shown: the finished tab it replaces gives way. */
 function takeReplacement(r: ReplacedTab | undefined) {
@@ -589,8 +633,13 @@ export function appendConsole(session: DebugSessionId, category: string, raw: st
     const prev = s.console[session] ?? [];
     const next = [...prev];
     appendConsoleLines(next, category, spans);
-    trimConsole(next);
-    return { console: { ...s.console, [session]: next } };
+    const trimmed = trimConsole(next);
+    return {
+      console: { ...s.console, [session]: next },
+      ...(trimmed
+        ? { consoleDropped: { ...s.consoleDropped, [session]: (s.consoleDropped[session] ?? 0) + trimmed } }
+        : {}),
+    };
   });
   republishForPorts();
 }
@@ -608,21 +657,55 @@ export function appendConsoleQueued(session: DebugSessionId, category: string, r
   } else {
     pendingOutput.push({ session, category, raw });
   }
+  capPendingOutput(session);
   if (outputFlushHandle === null) {
-    outputFlushHandle = {
-      raf: requestAnimationFrame(flushConsoleOutput),
-      timeout: window.setTimeout(flushConsoleOutput, 100),
-    };
+    // Next frame, or later when Settings › Tools › Terminal › Max FPS asks for fewer frames (#5897).
+    const fps = Number(workflowSettings().terminal.maxFps);
+    const since = performance.now() - lastOutputFlush;
+    const wait = fps > 0 && since >= 0 ? Math.round(1000 / fps) - since : 0;
+    outputFlushHandle =
+      wait > 16
+        ? { raf: 0, timeout: window.setTimeout(flushConsoleOutput, wait) }
+        : { raf: requestAnimationFrame(flushConsoleOutput), timeout: window.setTimeout(flushConsoleOutput, 100) };
+  }
+}
+
+/** Lines dropped from the front of the pending output, per session, until the next flush. */
+const pendingDropped = new Map<DebugSessionId, number>();
+
+/** Drops the oldest pending output of `session` past [MAX_PENDING_CHARS], whole lines at a time. */
+function capPendingOutput(session: DebugSessionId) {
+  let total = 0;
+  for (const chunk of pendingOutput) if (chunk.session === session) total += chunk.raw.length;
+  let excess = total - MAX_PENDING_CHARS;
+  while (excess > 0) {
+    const at = pendingOutput.findIndex((chunk) => chunk.session === session);
+    const chunk = pendingOutput[at]!;
+    // Up to the end of the line that holds the excess; a chunk without a later newline goes whole.
+    const end = chunk.raw.indexOf("\n", Math.min(excess, chunk.raw.length) - 1);
+    const cut = end < 0 ? chunk.raw.length : end + 1;
+    let lines = 0;
+    for (let i = chunk.raw.indexOf("\n"); i >= 0 && i < cut; i = chunk.raw.indexOf("\n", i + 1)) lines++;
+    pendingDropped.set(session, (pendingDropped.get(session) ?? 0) + lines);
+    if (cut >= chunk.raw.length) pendingOutput.splice(at, 1);
+    else chunk.raw = chunk.raw.slice(cut);
+    excess -= cut;
   }
 }
 
 function flushConsoleOutput() {
   cancelOutputFlush();
   if (pendingOutput.length === 0) return;
+  lastOutputFlush = performance.now();
   const chunks = pendingOutput.splice(0);
+  const dropped = new Map(pendingDropped);
+  pendingDropped.clear();
   const printed: Array<[DebugSessionId, string]> = [];
   useDebug.setState((s) => {
     const consoleBySession = { ...s.console };
+    const droppedBySession = { ...s.consoleDropped };
+    for (const [session, count] of dropped)
+      if (s.sessions[session]) droppedBySession[session] = (droppedBySession[session] ?? 0) + count;
     for (const { session, category, raw } of chunks) {
       if (!s.sessions[session]) continue;
       const spans = outputSpans(session, category, raw);
@@ -632,10 +715,11 @@ function flushConsoleOutput() {
       const prev = consoleBySession[session] ?? [];
       const next = [...prev];
       appendConsoleLines(next, category, spans);
-      trimConsole(next);
+      const trimmed = trimConsole(next);
+      if (trimmed) droppedBySession[session] = (droppedBySession[session] ?? 0) + trimmed;
       consoleBySession[session] = next;
     }
-    return { console: consoleBySession };
+    return { console: consoleBySession, consoleDropped: droppedBySession };
   });
   republishForPorts();
   for (const [session, text] of printed) debugServerPage(session, text);
@@ -775,15 +859,28 @@ function appendConsoleLines(lines: ConsoleLine[], category: string, spans: Span[
           line.spans = [];
         }
       }
-      line.text += piece;
-      line.spans = appendSpans(line.spans, [{ ...span, text: piece }]);
-      if (piece === "\n") line = undefined;
+      let rest = piece;
+      while (rest) {
+        if (!line) {
+          line = { id: ++lineSeq, category, text: "", spans: [] };
+          lines.push(line);
+        }
+        const room = piece === "\n" ? 1 : MAX_LINE_LENGTH - line.text.length;
+        const part = rest.slice(0, Math.max(room, 0));
+        rest = rest.slice(part.length);
+        if (part) {
+          line.text += part;
+          line.spans = appendSpans(line.spans, [{ ...span, text: part }]);
+        }
+        // A full line continues on the next one.
+        if (rest || piece === "\n") line = undefined;
+      }
     }
   }
 }
 
-/** Drops the oldest lines once past the line or configured character cap. */
-function trimConsole(lines: ConsoleLine[]) {
+/** Drops the oldest lines once past the line or configured character cap; returns how many. */
+function trimConsole(lines: ConsoleLine[]): number {
   let drop = 0;
   if (lines.length > MAX_CONSOLE_LINES) {
     drop = lines.length - MAX_CONSOLE_LINES + Math.ceil(MAX_CONSOLE_LINES / 10);
@@ -801,12 +898,17 @@ function trimConsole(lines: ConsoleLine[]) {
     }
   }
   if (drop > 0) lines.splice(0, drop);
+  return drop;
 }
 
 export function clearConsole(session: DebugSessionId) {
   flushConsoleOutput();
   ansiStreams.delete(session);
-  useDebug.setState((s) => ({ console: { ...s.console, [session]: [] } }));
+  pendingDropped.delete(session);
+  useDebug.setState((s) => ({
+    console: { ...s.console, [session]: [] },
+    consoleDropped: { ...s.consoleDropped, [session]: 0 },
+  }));
 }
 
 // --- lifecycle ---------------------------------------------------------------
@@ -838,6 +940,7 @@ export async function startPreparedSession(
       }),
     },
     console: { ...s.console, [id]: [] },
+    consoleDropped: { ...s.consoleDropped, [id]: 0 },
     active: id,
   }));
   publishContext();
@@ -879,6 +982,8 @@ export async function startSession(
     rerunnable?: boolean;
     /** `false`: keep the current tool window (the Services panel starts debuggers in place). */
     show?: boolean;
+    /** Starts the backend session instead of `debugStart` (a notebook kernel's debugger). */
+    start?: () => Promise<DebugSessionId>;
   } = {},
 ): Promise<DebugSessionId | null> {
   if (!isTauri()) {
@@ -903,7 +1008,13 @@ export async function startSession(
     await flushBreakpoints();
     options.preparation?.signal.throwIfAborted();
     const adapterStarted = performance.now();
-    const id = await call(commands.debugStart(launch));
+    const pending = { name: launch.name, runConfig: options.runConfig };
+    pendingConfigs.push(pending);
+    const id = await (options.start?.() ?? call(commands.debugStart(launch))).finally(() => {
+      // Its session took the entry when it was announced, unless it never was.
+      const at = pendingConfigs.indexOf(pending);
+      if (at >= 0) pendingConfigs.splice(at, 1);
+    });
     console.info("Debug adapter started", { name: launch.name, ms: performance.now() - adapterStarted });
     owned.add(id);
     if (afterDetach && !options.preparation) replaced = replaceFinished(launch.name, options.runConfig?.id);
@@ -1167,8 +1278,18 @@ export function topFrame(frames: StackFrame[]): StackFrame | null {
   return frames.find((f) => f.path && f.presentationHint !== "label") ?? frames[0] ?? null;
 }
 
+/** Sessions whose next stop ends an instruction step: it selects the frame that holds the program counter. */
+const instructionSteps = new Set<DebugSessionId>();
+
+/** The step about to be sent moves by one instruction (`false`: it was not sent after all). */
+export function markInstructionStep(id: DebugSessionId, on: boolean) {
+  if (on) instructionSteps.add(id);
+  else instructionSteps.delete(id);
+}
+
 function markTerminated(id: DebugSessionId) {
   stopTaskbarFlash();
+  instructionSteps.delete(id);
   forgetImports(id);
   const page = serverPages.get(id)?.page;
   if (serverPages.delete(id) && page != null) void stopSession(page);
@@ -1222,19 +1343,25 @@ export function selectFrame(id: DebugSessionId, frameId: number, reveal = true) 
   void loadLocals(id, frameId);
 }
 
-/** `newStop`: false when returning to an earlier stop, whose breakpoint hit was handled when it happened. */
-async function loadFrames(id: DebugSessionId, threadId: number, reveal: boolean, newStop = true) {
+/**
+ * `newStop`: false when returning to an earlier stop, whose breakpoint hit was handled when it happened.
+ * `exact`: select the innermost frame even without source (after an instruction step into a library).
+ */
+async function loadFrames(id: DebugSessionId, threadId: number, reveal: boolean, newStop = true, exact = false) {
+  if (useDebug.getState().sessions[id]?.framesError) patch(id, { framesError: null });
   const before = useDebug.getState().sessions[id];
   let frames: StackFrame[] = [];
+  let framesError: string | null = null;
   try {
     frames = await call(commands.debugStackTrace(id, threadId));
   } catch (e) {
-    console.warn("stackTrace failed", e);
+    logError("Debugger stack trace", e);
+    framesError = e instanceof Error ? e.message : String(e);
   }
   const s = useDebug.getState().sessions[id];
   if (!s || s.status !== "paused" || s.selectedThread !== threadId || s.frames !== before?.frames) return;
-  patch(id, { frames });
-  const top = topFrame(frames);
+  patch(id, { frames, framesError });
+  const top = exact ? (frames[0] ?? null) : topFrame(frames);
   if (newStop && top?.path && (s.stopReason === "breakpoint" || s.stopReason === "function breakpoint")) {
     void logSuspendingHit(id, top);
     consumeTemporary(top.path, top.line);
@@ -1251,6 +1378,7 @@ async function logSuspendingHit(id: DebugSessionId, frame: StackFrame) {
   const bp = breakpointsOf(frame.path!).find((b) => b.line === frame.line && b.enabled);
   if (!bp || !suspends(bp)) return;
   for (const part of logParts(bp, frame.path!)) {
+    // oxlint-disable-next-line no-await-in-loop -- console lines must be appended in log-part order
     const text = await interpolateLog(part, async (expr) => {
       const v = await call(commands.debugEvaluateIn(id, frame.id, expr, "repl"));
       return v.value;
@@ -1268,22 +1396,48 @@ async function loadThreads(id: DebugSessionId) {
   }
 }
 
+export interface FrameLocals {
+  scopes: Scope[];
+  /** Variables of the first non-expensive scope. */
+  locals: Variable[];
+}
+
+let frameLocalsMemo: { key: string; frames: readonly StackFrame[] | undefined; value: Promise<FrameLocals> } | null =
+  null;
+
+/**
+ * Scopes and first-scope variables of `frameId` at the current stop. Inline values and the Variables view
+ * ask for the same frame on every stop; they share one request, since an adapter may take seconds to
+ * format a large local (#6170).
+ */
+export function frameLocals(id: DebugSessionId, frameId: number): Promise<FrameLocals> {
+  const { stopSeq, variablesEpoch, sessions } = useDebug.getState();
+  const key = `${id}:${frameId}:${stopSeq}:${variablesEpoch}`;
+  // Every stop loads a new stack: a stop counter that starts over cannot hand out an old answer.
+  const frames = sessions[id]?.frames;
+  if (frameLocalsMemo?.key !== key || frameLocalsMemo.frames !== frames) {
+    const value = (async () => {
+      const scopes = await call(commands.debugScopes(id, frameId));
+      const scope = scopes.find((sc) => !sc.expensive);
+      const locals = scope ? await call(commands.debugVariables(id, scope.variablesReference)) : [];
+      return { scopes, locals };
+    })();
+    frameLocalsMemo = { key, frames, value };
+  }
+  return frameLocalsMemo.value;
+}
+
 /** Locals of `frameId` (first non-expensive scope) for inline values. */
 async function loadLocals(id: DebugSessionId, frameId: number) {
   const frames = useDebug.getState().sessions[id]?.frames;
   const values: Record<string, string> = Object.create(null);
   const variables: Record<string, Variable> = Object.create(null);
   try {
-    const scopes = await call(commands.debugScopes(id, frameId));
-    const scope = scopes.find((sc) => !sc.expensive);
-    if (scope) {
-      const vars = await call(commands.debugVariables(id, scope.variablesReference));
-      for (const v of vars)
-        if (v.name && !Object.hasOwn(values, v.name)) {
-          values[v.name] = v.value;
-          variables[v.name] = v;
-        }
-    }
+    for (const v of (await frameLocals(id, frameId)).locals)
+      if (v.name && !Object.hasOwn(values, v.name)) {
+        values[v.name] = v.value;
+        variables[v.name] = v;
+      }
   } catch {
     // No inline values.
   }
@@ -1505,7 +1659,13 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       updateExecutionPoint();
       void loadThreads(id);
       // The stop a stream trace ends in would bring the source tab over the trace tab that shows its result.
-      void loadFrames(id, event.threadId, !markTraceStop(id, event.threadId, s.stops + 1));
+      void loadFrames(
+        id,
+        event.threadId,
+        !markTraceStop(id, event.threadId, s.stops + 1),
+        true,
+        instructionSteps.delete(id),
+      );
       const dbg = workflowSettings().debugger;
       try {
         // A session debugged in place from Services shows its debugger there (#4773).
@@ -1575,9 +1735,15 @@ export function handleDebugEvent(id: DebugSessionId, event: DebugEvent) {
       patch(id, { exitCode: event.code });
       appendConsole(id, "system", `\nProcess finished with exit code ${event.code}\n`);
       break;
-    case "terminated":
+    case "terminated": {
+      // The connected program ended by itself (not Stop, not a wait cancelled or failed):
+      // a Python Debug Server waits for the next one.
+      const connected = s.status === "running" || s.status === "paused";
+      const again = s.parent == null && connected && listensAgain(s.runConfig) && !rerunning.has(id);
       markTerminated(id);
+      if (again) void rerunSession(id);
       break;
+    }
     case "capabilities":
       void loadCapabilities(id);
       break;
@@ -1620,7 +1786,8 @@ export function resetSessions() {
   ansiStreams.clear();
   announcedPorts.clear();
   serverPages.clear();
-  useDebug.setState({ sessions: {}, active: null, console: {}, stopSeq: 0, variablesEpoch: 0 });
+  pendingDropped.clear();
+  useDebug.setState({ sessions: {}, active: null, console: {}, consoleDropped: {}, stopSeq: 0, variablesEpoch: 0 });
   useExecutionPoint.setState({ path: null, line: 0, top: true, values: {}, variables: {} });
   publishContext();
 }

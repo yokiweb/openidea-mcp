@@ -28,7 +28,11 @@ pub use syntax::{
     VueComponentImport, VueRefAccess, VueRefElement, WebReference, WebReferenceKind, merge_kinds, merge_visibility,
     set_external_syntax, shift_pos, shift_range,
 };
-pub use syntax::{MethodBody, PhpAlignment, PythonClassFacts, PythonFacts, PythonMethodFacts};
+pub use syntax::{
+    MethodBody, PhpAlignment, PytestFixture, PytestFixtureSlot, PytestFixtureUse, PytestFixtureUseKind, PytestImport,
+    PytestModule, PythonClassFacts, PythonFacts, PythonMethodFacts, PythonSuppression, bundler_aliases,
+    resolve_fixture, visible_fixtures,
+};
 
 /// Parsed form of `languages/<id>.toml`. Backend-only; the UI gets [`LanguageInfo`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,6 +125,9 @@ pub struct FrameworkFiles {
     pub extensions: Vec<String>,
     /// Matched like language servers' `root-markers`, e.g. `manage.py`.
     pub root_markers: Vec<String>,
+    /// Require the marker directly beside `folder`.
+    #[serde(default)]
+    pub root_marker_in_parent: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Type)]
@@ -355,6 +362,7 @@ pub enum FoldKind {
     Region,
     Comment,
     Imports,
+    Compact,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]

@@ -455,14 +455,16 @@ function ToolRow({ tw, title, indices }: { tw: ToolWindowContribution; title: st
 function RecentFileRow({ item, current }: { item: RecentFileItem; current: boolean }) {
   const deco = useFileDecoration(item.editor ? "" : item.path);
   const { icon } = useFilePresentation(item.editor ? "" : item.path);
+  const title = item.editor ? item.name : (deco.tabTitle ?? item.name);
+  const indices = title === item.name ? item.indices : [];
   return (
     <>
-      <Icon name={item.editor?.icon ?? icon} size={16} className={styles.icon} />
+      <Icon name={item.editor?.icon ?? deco.tabIcon ?? icon} size={16} className={styles.icon} />
       <span
         className={clsx(styles.name, styles.fileName, current && styles.current)}
         style={deco.color ? { color: deco.color } : undefined}
       >
-        <HighlightedText text={item.name} indices={item.indices} tone="strong" />
+        <HighlightedText text={title} indices={indices} tone="strong" />
       </span>
       {item.dir && <span className={styles.dir}>{item.dir}</span>}
     </>
@@ -560,15 +562,17 @@ function SnippetCode({
     };
   }, [key, language, text, tokens]);
   const segments = useMemo(() => lineSegments(lines, tokens ?? []), [lines, tokens]);
+  const rows = segments.map((segs, i) => ({ segs, no: first + i }));
   return (
     <pre className={styles.snippet} style={style}>
-      {segments.map((segs, i) => (
-        <div key={i} className={clsx(styles.snippetLine, first + i === caret && styles.caretLine)}>
-          <span className={styles.lineNo}>{first + i + 1}</span>
+      {rows.map(({ segs, no }) => (
+        <div key={no} className={clsx(styles.snippetLine, no === caret && styles.caretLine)}>
+          <span className={styles.lineNo}>{no + 1}</span>
           <span className={styles.code}>
             {segs.length
               ? segs.map((seg, j) =>
                   seg.cls ? (
+                    // oxlint-disable-next-line react/no-array-index-key -- highlighted segments repeat; position is the identity
                     <span key={j} className={seg.cls}>
                       {seg.text}
                     </span>

@@ -1,14 +1,15 @@
 //! Security audit lead 2: every `vcs_*` command Restricted Mode allows, run against a
 //! repository whose config names a program for a signed commit, an index read, an external
 //! diff, a clean filter and a missing object. None may run.
-use ide_core::{NullSink, RequestId};
-use ide_host::{Host, HostConfig, catalogue::TrustClass, ops, ops::vcs};
+mod common;
+
+use ide_core::RequestId;
+use ide_host::{Host, catalogue::TrustClass, ops, ops::vcs};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 /// Allowed in Restricted Mode and not swept: none of them starts git for the project.
 const NOT_THE_PROJECT_REPOSITORY: [&str; 8] = [
@@ -51,6 +52,7 @@ fn arm(root: &Path, markers: &Path) -> Armed {
         git(root, &["config", key, value]);
     }
     std::fs::write(root.join("src/a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(root.join("asset.jpg"), [0xff, 0xd8]).unwrap();
     git(root, &["add", "."]);
     git(root, &["commit", "-qm", "first"]);
     let first = git(root, &["rev-parse", "HEAD"]);
@@ -141,17 +143,7 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
     clear(&markers);
     let project = arm(&base.join("project"), &markers);
     let external = arm(&base.join("external"), &markers);
-    let host = Host::new(HostConfig {
-        config_dir: base.join("config"),
-        data_dir: base.join("data"),
-        local_data_dir: base.join("data"),
-        languages: Arc::new(ide_language::LanguageRegistry::load(None).unwrap()),
-        syntax: Arc::default(),
-        sink_for: Box::new(|_| Arc::new(NullSink)),
-        owner: |w| w,
-        runtime: tokio::runtime::Handle::current(),
-        project_environment: false,
-    });
+    let host = Host::new(common::host_config(&base));
     host.trust.decide(&project.root, false, false).unwrap();
     clear(&markers);
     assert!(!host.open_project("main", &project.root).unwrap().is_trusted());
@@ -177,6 +169,7 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         call!("vcs_line_hunks", "", vcs::vcs_line_hunks(host, w, file.clone())),
         call!("vcs_staging_line_hunks", "", vcs::vcs_staging_line_hunks(host, w, file.clone(), None)),
         call!("vcs_file_at", "", vcs::vcs_file_at(host, w, file.clone(), None)),
+        call!("vcs_image_at", "", vcs::vcs_image_at(host, w, project.root.join("asset.jpg"), ":0".into())),
         call!(
             "vcs_diff_entries",
             "",
@@ -184,6 +177,45 @@ async fn restricted_vcs_commands_run_no_program_of_the_repository() {
         ),
         call!("vcs_blame", "", vcs::vcs_blame(host, w, file.clone(), None, None)),
         call!("vcs_block_history", "", vcs::vcs_block_history(host, w, RequestId(1), file.clone(), None, (0, 1))),
+        call!(
+            "vcs_block_history_summary",
+            "",
+            vcs::vcs_block_history_summary(host, w, RequestId(31), file.clone(), None, (0, 1))
+        ),
+        call!(
+            "vcs_block_history_revisions",
+            "",
+            vcs::vcs_block_history_revisions(
+                host,
+                w,
+                RequestId(32),
+                file.clone(),
+                ide_vcs::BlockHistoryAnchor { commit: project.head.clone(), lines: (0, 1) },
+                0,
+                vec![project.first.clone()]
+            )
+        ),
+        call!(
+            "vcs_block_history_revisions_at",
+            "",
+            vcs::vcs_block_history_revisions_at(
+                host,
+                w,
+                RequestId(34),
+                file.clone(),
+                // Two spots so the parallel scoped-thread path runs in Restricted Mode.
+                vec![
+                    ide_vcs::BlockRevisionSpot {
+                        id: project.head.clone(),
+                        ranges: Some(vec![ide_vcs::BlockSpotRange { path: "src/a.txt".into(), start: 1, end: 3 }])
+                    },
+                    ide_vcs::BlockRevisionSpot {
+                        id: project.first.clone(),
+                        ranges: Some(vec![ide_vcs::BlockSpotRange { path: "src/a.txt".into(), start: 1, end: 2 }])
+                    }
+                ]
+            )
+        ),
         call!("vcs_log", "", vcs::vcs_log(host, w, root(), Default::default())),
         call!("vcs_log_refs", "", vcs::vcs_log_refs(host, w, root())),
         call!("vcs_log_users", "", vcs::vcs_log_users(host, w, root())),

@@ -1,4 +1,3 @@
-import { showShelfDiff } from "./shelf";
 import type { Stash } from "@/bindings";
 import { commitRepo } from "./multiRoot";
 /** VCS actions (ids match keymaps/intellij-macos.ts where bound). */
@@ -7,12 +6,14 @@ import { getContext } from "@/platform/context";
 import { loadSettings, useProject } from "@/platform/project";
 import { call, commands } from "@/platform/ipc";
 import { workflowSettings } from "@/platform/workflowSettings";
+import { whileGitEnabled } from "@/platform/gitEnabled";
 import { activeEditor, editorsFor } from "@/editor/api";
 import { Menu, type MenuItem } from "@/ui";
 import {
   editorService,
   maybeEditorService,
   notifications,
+  projectViewContextLead,
   projectViewSelection,
   toolWindowService,
   type WorktreeReview,
@@ -53,6 +54,7 @@ import {
   showUnstashDialog,
 } from "./changeOps";
 import { setAmend, showsIgnoredFiles, toggleIgnoredFiles, useCommit } from "./commitStore";
+import { commitDialogTreeSelection } from "./commitDialogSelection";
 import { amendPreviewNode } from "./amendPreview";
 import { SELECT_AMEND_TARGET, type EarlierAmend } from "./amendTargets";
 import { TOGGLE_IGNORED_FILES } from "./ignoredFiles";
@@ -71,6 +73,7 @@ import {
   type DiffData,
 } from "./diffInput";
 import { buildChangeTree, changeFileNodes, changeGroupPaths, selectedChangeNodes, type ChangeNode } from "./changes";
+import { currentChangeModules } from "./changeModules";
 import { useChangelists } from "./changelists";
 import { openDialog } from "./dialogs";
 import {
@@ -123,7 +126,9 @@ import {
   stagingAreaOn,
 } from "./staging";
 import { stagingRange } from "./stagingRange";
-import { focusedStashDiff, showStashDiff, type StashDiffRequest } from "./stashDiff";
+import { showStashDiff, type StashDiffRequest } from "./stashDiff";
+import { focusedDiffSource, type DiffSource } from "./diffSource";
+import { displayPath } from "./compareData";
 import { showStashChanges, type StashEntry } from "./StashChanges";
 import { showSyncCommitsForCurrent } from "./SyncCommitsPopup";
 import { tx } from "@/platform/i18n";
@@ -189,6 +194,9 @@ export function currentChangeTree(): ChangeNode[] {
     undefined,
     commit.groupByRepo,
     commit.showUnversionedSeparately,
+    [],
+    currentChangeModules(),
+    commit.groupByModule,
   );
 }
 
@@ -224,6 +232,8 @@ function showDiffTargets(tree: readonly ChangeNode[], paths: readonly string[], 
 function changedPaths(arg: unknown): string[] {
   const explicit = argPaths(arg);
   if (explicit?.length) return explicit;
+  const dialog = commitDialogTreeSelection();
+  if (dialog) return dialog.paths;
   const sel = useCommit.getState().selection;
   return commitWindowFocused() ? sel : [];
 }
@@ -259,7 +269,8 @@ function gutterTarget(arg: unknown, flag: "staged" | "unstaged"): GutterChangeTa
 /** Files the current context refers to: argument, commit view selection, or the active file. */
 function contextPaths(arg: unknown): string[] {
   const changed = changedPaths(arg);
-  if (changed.length) return changed;
+  // The Commit dialog tree's selection is final, even when it is empty.
+  if (changed.length || commitDialogTreeSelection()) return changed;
   const active = maybeEditorService()?.activePath();
   return active ? [active] : [];
 }
@@ -269,22 +280,66 @@ function contextPaths(arg: unknown): string[] {
  * else the Project view's — it keeps its selection while another view has focus — else the
  * active file.
  */
-function selectedPaths(arg: unknown): string[] {
+function selectedPaths(arg: unknown, project = projectViewSelection()): string[] {
   const changed = changedPaths(arg);
   if (changed.length) return changed;
+  // The Commit dialog tree's selection is final, even when it is empty.
+  if (commitDialogTreeSelection()) return [];
   if (commitWindowFocused() && useCommit.getState().selectionKeys.some((key) => key.startsWith("amend:"))) return [];
   if (commitWindowFocused() && stagingAreaOn() && showsIgnoredFiles(useVcs.getState().root ?? "")) {
     const { selectionKeys } = useCommit.getState();
     if (selectionKeys.length && selectionKeys.every((key) => key === "group:ignored" || key.startsWith("ignored:")))
       return [];
   }
-  const project = projectViewSelection();
   return project.length ? project : contextPaths(arg);
 }
 
-/** Paths a file action targets: the Project view's selection while it has focus, else the open file. */
+function notifySelectChangedFile() {
+  notifications().notify({ group: "vcs", level: "info", title: "Select a changed file to show its diff" });
+}
+
+/**
+ * A file the diff actions guessed (the Project view's or the editor's) that has no local
+ * changes: say so rather than open an empty diff against HEAD.
+ */
+function notifyNoLocalChanges(path: string) {
+  notifications().notify({ group: "vcs", level: "info", title: tx`No local changes in ${displayPath(path)}` });
+}
+
+/** Show Diff in the focused view: its own way, else its selection's diff in the editor. */
+async function showSourceDiff(source: DiffSource) {
+  if (source.show) return source.show();
+  const data = await source.diff?.();
+  if (data) await openVcsDiff(data, { preview: true });
+  else notifySelectChangedFile();
+}
+
+/** Show Diff in New Window in the focused view; a view without a plain diff shows its own. */
+async function showSourceDiffInNewWindow(source: DiffSource) {
+  const data = await source.diff?.();
+  if (data) showDiffWindow(data, () => void openDiff(data, { preview: true }));
+  else if (source.show) await source.show();
+  else notifySelectChangedFile();
+}
+
+/**
+ * Like {@link selectedPaths}, but the Project view's selection counts only while the tree has
+ * focus or owns the context: over the editor the active file wins.
+ */
+function focusedSelection(arg: unknown, ctx: { projectViewFocus?: unknown }): string[] {
+  return selectedPaths(arg, ctx.projectViewFocus || projectViewContextLead() ? projectViewSelection() : []);
+}
+
+/** Uses the Project view's selection while the tree has focus or owns the context. */
 function focusedPaths(arg: unknown, ctx: { projectViewFocus?: unknown }): string[] {
-  return ctx.projectViewFocus ? selectedPaths(arg) : contextPaths(arg);
+  return ctx.projectViewFocus || projectViewContextLead() ? selectedPaths(arg) : contextPaths(arg);
+}
+
+/** The chosen repository, or every repository (only those with uninitialized submodules when `missing`). */
+function submoduleRepos(arg: unknown, missing: boolean): string[] {
+  const chosen = arg && typeof arg === "object" && "repo" in arg ? operationRepo(arg) : null;
+  const { heads, roots } = useVcs.getState();
+  return (chosen ? [chosen] : roots).filter((root) => !missing || !!heads[root]?.uninitializedSubmodules?.length);
 }
 
 /**
@@ -332,6 +387,7 @@ const OPERATIONS: MenuItem[] = [
   { kind: "action", action: "vcs.compareWithBranch" },
   { kind: "separator" },
   { kind: "action", action: "vcs.branches" },
+  { kind: "action", action: "vcs.copyBranchName" },
   { kind: "action", action: "vcs.push" },
   { kind: "action", action: "vcs.stash" },
   { kind: "action", action: "vcs.unstash" },
@@ -359,6 +415,9 @@ interface TagTarget {
   tag: string;
   repo: string | null;
 }
+
+/** Actions that do not run git, registered while Git integration is off too. */
+const KEPT_WITHOUT_GIT = new Set(["vcs.localHistory"]);
 
 export function registerVcsActions(): () => void {
   const actions: Action[] = [
@@ -605,6 +664,38 @@ export function registerVcsActions(): () => void {
       },
     },
     {
+      id: "vcs.lfsPull",
+      title: "Pull LFS Objects",
+      category: "Git",
+      icon: "git-pull",
+      when: "vcsAvailable && vcsLfsRepositories",
+      keywords: ["git lfs pull", "large file storage"],
+      run: async ({ arg }) => {
+        const chosen = arg && typeof arg === "object" && "repo" in arg ? operationRepo(arg) : null;
+        const { heads, roots } = useVcs.getState();
+        const repos = chosen ? [chosen] : roots.filter((root) => heads[root]?.lfs);
+        if (await runRemote({ op: "pullLfs" }, undefined, repos))
+          for (const repo of repos) notifications().expire?.(`vcs.lfs:${repo}`);
+      },
+    },
+    {
+      id: "vcs.initSubmodules",
+      title: "Initialize Submodules",
+      category: "Git",
+      when: "vcsAvailable && vcsUninitializedSubmodules",
+      keywords: ["submodule update --init", "recurse submodules"],
+      enabled: ({ arg }) => submoduleRepos(arg, true).length > 0,
+      run: ({ arg }) => void runRemote({ op: "initSubmodules" }, undefined, submoduleRepos(arg, true)),
+    },
+    {
+      id: "vcs.syncSubmodules",
+      title: "Sync Submodule URLs",
+      category: "Git",
+      when: VCS,
+      keywords: ["submodule sync", "gitmodules"],
+      run: ({ arg }) => void runRemote({ op: "syncSubmodules" }, undefined, submoduleRepos(arg, false)),
+    },
+    {
       id: "vcs.refresh",
       title: "Refresh VCS Status",
       category: "Git",
@@ -724,6 +815,16 @@ export function registerVcsActions(): () => void {
         if (!explicit?.length && ed?.view.hasFocus) {
           if (rollbackSelectedLines(ed.view, ed.ctx.path) || stagingAreaOn()) return;
         }
+        // The Commit dialog's tree, while it owns the focus, targets its own selection;
+        // an empty selection is final and does not fall back to the checked changes.
+        const dialog = commitDialogTreeSelection();
+        if (dialog && !explicit?.length) {
+          if (dialog.paths.length) {
+            const files = rollbackCandidates(dialog.paths);
+            if (files.length) showRollbackDialog(files);
+          }
+          return;
+        }
         // The Commit window's subject is its tree selection; when the selection holds
         // nothing rollbackable (unversioned files, stale paths), the checked changes are
         // instead — as IDEA's toolbar Rollback acts on the checked changes there.
@@ -757,9 +858,9 @@ export function registerVcsActions(): () => void {
       // In the Git Log's changed files it shows the commit's diff instead.
       keyWhen: "!editorTextFocus && !diffEditorFocus && !vcsLogChangesFocus && !vcsLogRevisionFocus",
       run: async ({ arg, ctx }) => {
-        if (ctx.shelfFocus && arg === undefined) return showShelfDiff();
-        const stash = arg === undefined ? focusedStashDiff() : null;
-        if (stash) return showStashDiff(stash, workflowSettings().vcs.git.stashDiffTarget);
+        // A view with changes of its own (two revisions, a shelf, a stash) shows its selection.
+        const source = arg === undefined ? focusedDiffSource() : null;
+        if (source) return showSourceDiff(source);
         if (arg === undefined && getContext().activeToolWindow === "commit") {
           const { amend, amendPreview, groupByDir, selectionKeys } = useCommit.getState();
           if (amend && amendPreview && selectionKeys.some((key) => key.startsWith("amend:"))) {
@@ -771,12 +872,13 @@ export function registerVcsActions(): () => void {
         }
         const line =
           arg && typeof arg === "object" && "line" in arg ? Number((arg as { line: unknown }).line) : undefined;
-        const paths = selectedPaths(arg);
+        const paths = focusedSelection(arg, ctx);
         if (!paths.length) {
           notifications().notify({ group: "vcs", level: "info", title: "Select a changed file to show its diff" });
           return;
         }
         if (await showDirectoryWorkingDiff(paths)) return;
+        if (arg === undefined && !paths.some((path) => statusOf(path))) return notifyNoLocalChanges(paths[0]!);
         const tree = currentChangeTree();
         // The selected rows while the tree has focus: a file under Staged or Unstaged diffs that side.
         const targets = showDiffTargets(tree, paths, !argPaths(arg)?.length && commitWindowFocused());
@@ -798,6 +900,7 @@ export function registerVcsActions(): () => void {
         }
         for (const target of targets.slice(0, 5)) {
           const data = typeof target === "string" ? groupDiffData(tree, target) : changeNodeDiffData(tree, target);
+          // oxlint-disable-next-line no-await-in-loop -- diff tabs open in selection order
           await openVcsDiff({ ...data, line }, { preview: targets.length === 1 });
         }
       },
@@ -809,10 +912,15 @@ export function registerVcsActions(): () => void {
       icon: "diff",
       when: VCS,
       keyWhen: "!editorTextFocus",
-      run: ({ arg }) => {
+      run: ({ arg, ctx }) => {
         const requested = arg && typeof arg === "object" && "left" in arg && "right" in arg ? (arg as DiffData) : null;
-        const path = selectedPaths(arg)[0];
-        const data = requested ?? focusedDiffNavigator()?.viewer?.()?.data ?? (path ? workingDiffData(path) : null);
+        // A view with changes of its own (two revisions, a shelf, a stash) shows its selection.
+        const source = arg === undefined ? focusedDiffSource() : null;
+        if (source) return showSourceDiffInNewWindow(source);
+        const viewed = requested ?? focusedDiffNavigator()?.viewer?.()?.data;
+        const path = focusedSelection(arg, ctx)[0];
+        if (!viewed && arg === undefined && path && !statusOf(path)) return notifyNoLocalChanges(path);
+        const data = viewed ?? (path ? workingDiffData(path) : null);
         if (!data) {
           notifications().notify({ group: "vcs", level: "info", title: "Select a changed file to show its diff" });
           return;
@@ -826,8 +934,8 @@ export function registerVcsActions(): () => void {
       category: "Git",
       icon: "diff",
       when: VCS,
-      run: async ({ arg }) => {
-        const paths = selectedPaths(arg);
+      run: async ({ arg, ctx }) => {
+        const paths = focusedSelection(arg, ctx);
         if (!paths.length) {
           notifications().notify({ group: "vcs", level: "info", title: "Open or select a file or folder to compare" });
           return;
@@ -1321,8 +1429,10 @@ export function registerVcsActions(): () => void {
     },
   ];
   const stopTracking = trackFileHistory();
-  const unregister = registerActions(actions);
+  const unregister = registerActions(actions.filter((a) => KEPT_WITHOUT_GIT.has(a.id)));
+  const unregisterGit = whileGitEnabled(() => registerActions(actions.filter((a) => !KEPT_WITHOUT_GIT.has(a.id))));
   return () => {
+    unregisterGit();
     unregister();
     stopTracking();
   };

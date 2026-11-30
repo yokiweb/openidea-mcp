@@ -32,6 +32,7 @@ import {
 import { downloadJdkActions } from "@/platform/jdk";
 import { buildToolRecovery } from "@/platform/buildToolRecovery";
 import { useProject } from "@/platform/project";
+import { isRemoteWindow } from "@/platform/remote";
 import { executeAction } from "@/platform/actions";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { maybeEditorService, notifications, toolWindowService, useDebugRunSessions } from "@/workbench/contributions";
@@ -50,14 +51,26 @@ import {
 import { PluginTestOutput } from "./testing/plugin";
 import { GoTestOutput } from "./testing/go";
 import { RecordsOutput } from "./testing/records";
+import { SwiftTestOutput } from "./testing/swift";
 import { DotnetReports } from "./testing/dotnet";
+import { XcodeReports, xcresultEvents } from "./testing/xcode";
 import { moveToReportedClasses } from "./testing/jvm";
 import { RubyTestOutput } from "./testing/ruby";
 import { TeamcityOutput } from "./testing/teamcity";
 import type { TestStdout } from "./testing/types";
+import { flutterMachineOutput, isFlutterMachineRun } from "./flutterMachine";
 import { recordTestStates } from "./testing/states";
+import { packageScript, watchLaunch } from "./testing/watch";
 import { failedTestPaths, leafTestPaths, rerunFailedConfigs, testsConfigs } from "./testing/rerun";
 import { testsBySubproject } from "./testing/gradleSubprojects";
+import {
+  snapshotFailures,
+  snapshotRunner,
+  snapshotTestConfigs,
+  snapshotUpdateArgs,
+  targetNodes,
+} from "./testing/snapshots";
+import type { StateQuery } from "./testing/states";
 import { buildCMake, isCMakeBuild } from "./cmake";
 import { compoundChildren } from "./configs";
 import { remoteLabel, startWithRemedies } from "./remote";
@@ -70,6 +83,7 @@ import { tomcatBrowserUrl } from "./tomcat";
 import { gradleBootLaunch, gradleDelegation, gradleTestLaunch } from "./gradleRun";
 import { openUrl } from "./navigate";
 import { tx, txPart } from "@/platform/i18n";
+import { followLaunchBuild } from "@/features/build/store";
 import { UNITY_CONFIG_KIND } from "./unity";
 
 /** The permanent "Current File" pseudo-configuration of the chooser (runs the active file's context). */
@@ -103,10 +117,13 @@ export interface RunSession {
   pinned?: boolean;
   /** Commit checks own these tabs so their output stays available for review. */
   backgroundCheck?: boolean;
+  /** Jest / Vitest watch mode: the process reruns the tests after each edit. */
+  watching?: boolean;
 }
 
 interface SessionRuntime {
   dotnetReports?: DotnetReports;
+  xcodeReports?: XcodeReports;
   resolveRequest?: { id: RequestId; controller: AbortController };
   console: ConsoleModel;
   tests: TestResults | null;
@@ -114,6 +131,8 @@ interface SessionRuntime {
   pluginTests: PluginTestOutput | null;
   /** Machine-readable stdout (`go test -json`, `--teamcity`, the Ruby reporter): fed to the parser, shown decoded. */
   stdout: TestStdout | null;
+  /** "Show console when a message is printed to stderr", for stderr decoded from `stdout` (`testStdErr`). */
+  onDecodedStderr?: () => void;
   queue: OutputChunk[];
   /**
    * rAF id while the page is visible, timeout id while hidden (rAF pauses in
@@ -126,6 +145,8 @@ interface SessionRuntime {
   generation: number;
   /** Called with every complete output line (e.g. waiting for a JDWP agent). */
   lineListeners: Array<(text: string) => void>;
+  /** Called with every line the IDE printed itself (`OutputChunk::System`). */
+  systemListeners: Array<(text: string) => void>;
   /** Called with output as shown (the Debug console of a debugger attached to this process). */
   outputListeners: Set<OutputListener>;
   /** Called once the process exited (run executors: collect a coverage report…). */
@@ -281,8 +302,71 @@ export async function loadConfigs(): Promise<void> {
       loadError: null,
       selectedId,
     });
+    if (isRemoteWindow()) void reattachRemoteRuns(root, configs);
   } catch (e) {
     useRun.setState({ loaded: true, loadError: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/** Reattaches running `ProcessManager` sessions (including `docker compose up`, `docker run` and apps) on a persistent remote daemon. */
+async function reattachRemoteRuns(root: string, knownConfigs: readonly RunConfig[]): Promise<void> {
+  let live;
+  try {
+    live = await commands.runList();
+  } catch {
+    return;
+  }
+  if (useProject.getState().project?.root !== root) return;
+  for (const info of live) {
+    if (!info.running) continue;
+    if (useRun.getState().sessions.some((s) => s.runId === info.id)) continue;
+    const sessionId = `run${++sessionSeq}`;
+    const channel = new Channel<OutputChunk>();
+    let generation = 0;
+    channel.onmessage = (chunk) => {
+      if (runtimes.get(sessionId)?.generation !== generation) return;
+      enqueue(sessionId, chunk);
+    };
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- attaches in turn with a project guard, then adds the session to shared run state
+      const attached = await call(commands.runAttach(info.id, channel));
+      if (useProject.getState().project?.root !== root) return;
+      if (useRun.getState().sessions.some((s) => s.runId === info.id)) continue;
+      const config = knownConfigs.find((c) => c.id === attached.config.id) ?? attached.config;
+      const rt = newRuntime(config);
+      generation = rt.generation;
+      if (attached.info.pty) rt.terminal = new TerminalOutput();
+      rt.lineListeners.push((line) => {
+        const port = startedPort(line);
+        if (
+          port !== null &&
+          runtimes.get(sessionId)?.generation === generation &&
+          getSession(sessionId)?.httpPort !== port
+        )
+          patchSession(sessionId, { httpPort: port });
+      });
+      runtimes.set(sessionId, rt);
+      const session: RunSession = {
+        id: sessionId,
+        config,
+        runId: attached.info.id,
+        status: attached.info.running ? "running" : "finished",
+        exitCode: null,
+        startedAt: Date.now(),
+        endedAt: attached.info.running ? null : Date.now(),
+        stdinClosed: !!config.stdinFile,
+        terminal: attached.info.pty,
+        pinned: workflowSettings().run.pinTabs || undefined,
+      };
+      useRun.setState((s) => ({
+        sessions: [...s.sessions, session],
+        activeSession: s.activeSession ?? sessionId,
+      }));
+      for (const chunk of attached.buffered) enqueue(sessionId, chunk);
+      flush(sessionId);
+    } catch {
+      /* run exited before attach */
+    }
   }
 }
 
@@ -620,10 +704,12 @@ function flush(sessionId: string) {
   rt.flushedAt = performance.now();
   const chunks = rt.queue.splice(0);
   for (const c of chunks) {
-    const text = c.kind === "stdout" && rt.stdout ? rt.stdout.feed(c.text) : c.text;
-    if (!text) continue;
-    rt.console.append({ ...c, text });
-    for (const l of rt.outputListeners) l(c.kind, text);
+    for (const shown of c.kind === "stdout" && rt.stdout ? rt.stdout.feed(c.text) : [c]) {
+      if (!shown.text) continue;
+      rt.console.append(shown);
+      for (const l of rt.outputListeners) l(shown.kind, shown.text);
+      if (shown.kind === "stderr" && c.kind === "stdout") rt.onDecodedStderr?.();
+    }
   }
   bump(sessionId);
 }
@@ -641,7 +727,7 @@ function enqueue(sessionId: string, chunk: OutputChunk) {
     // rAF pauses in background tabs; a timeout keeps consuming output so it doesn't
     // pile up until the console is shown again (issue #319: the console "kept
     // scrolling" the previous run's backlog after switching back to it).
-    const wait = FLUSH_INTERVAL - (performance.now() - rt.flushedAt);
+    const wait = flushInterval() - (performance.now() - rt.flushedAt);
     rt.flushHandle = document.hidden
       ? { timeout: window.setTimeout(() => flush(sessionId), 100) }
       : wait > 0
@@ -661,6 +747,12 @@ function enqueue(sessionId: string, chunk: OutputChunk) {
  * typing elsewhere from fitting in a frame (35% missed while 12k lines/s stream).
  */
 const FLUSH_INTERVAL = 50;
+
+/** `FLUSH_INTERVAL`, or longer when Settings › Tools › Terminal › Max FPS asks for fewer frames (#5897). */
+function flushInterval(): number {
+  const fps = Number(workflowSettings().terminal.maxFps);
+  return fps > 0 ? Math.max(FLUSH_INTERVAL, Math.round(1000 / fps)) : FLUSH_INTERVAL;
+}
 
 function cancelFlush(rt: SessionRuntime) {
   if (rt.flushHandle === null) return;
@@ -713,22 +805,33 @@ function newRuntime(config: RunConfig): SessionRuntime {
         })
       : null;
   const parser = pluginTests ? null : builtIn;
+  // A watch cycle's end records the test states like a finished run (gutter icons).
+  const applyTests = (events: TestEvent[]) => {
+    tests!.apply(events);
+    if (events.some((e) => e.type === "end")) recordTestStates(tests!);
+  };
   const feed = (line: string) => {
-    if (tests && parser) tests.apply(parser.feed(line));
+    if (tests && parser) applyTests(parser.feed(line));
   };
   const framework = tests && parser ? frameworkFor(config) : null;
   // PHPUnit `--teamcity` and Gradle's test init script report through service messages, Minitest,
-  // node:test and Mocha through the IDE's own reporters (RSpec has none: its progress dots must show as they come).
+  // node:test, Mocha, Jasmine and Python's unittest and doctest through the IDE's own reporters (RSpec has none: its progress dots must show as they come).
   const stdout =
     framework === "go"
       ? new GoTestOutput(feed)
-      : framework === "phpunit" || framework === "jvm"
-        ? new TeamcityOutput(feed)
+      : framework === "phpunit" || framework === "jvm" || framework === "cypress" // Cypress: its `teamcity` reporter
+        ? new TeamcityOutput(feed, framework !== "phpunit")
         : framework === "ruby" && config.kind !== "rspec"
           ? new RubyTestOutput(feed)
-          : framework === "node-test" || framework === "mocha"
+          : framework === "node-test" ||
+              framework === "mocha" ||
+              framework === "jasmine" ||
+              framework === "python-unittest" ||
+              framework === "python-doctest"
             ? new RecordsOutput(feed)
-            : null;
+            : framework === "swift" // Swift Testing's event stream
+              ? new SwiftTestOutput(feed)
+              : null;
   const runtime: SessionRuntime = {
     stdout,
     tests,
@@ -738,9 +841,11 @@ function newRuntime(config: RunConfig): SessionRuntime {
       maxChars: consoleCharLimit(),
       onLine: (text, kind) => {
         if (pluginTests && kind !== "system") pluginTests.feed(text);
-        if (parser && tests && kind !== "system" && !(kind === "stdout" && stdout)) tests.apply(parser.feed(text));
+        if (parser && tests && kind !== "system" && !(kind === "stdout" && stdout)) applyTests(parser.feed(text));
         if (kind !== "system") for (const l of runtime.lineListeners) l(text);
+        else for (const l of runtime.systemListeners) l(text);
         if (kind !== "system") runtime.dotnetReports?.feed(text);
+        if (kind !== "system") runtime.xcodeReports?.feed(text);
       },
     }),
     queue: [],
@@ -748,6 +853,7 @@ function newRuntime(config: RunConfig): SessionRuntime {
     flushedAt: -Infinity,
     generation: 0,
     lineListeners: [],
+    systemListeners: [],
     outputListeners: new Set(),
     input: "",
     terminal: null,
@@ -842,8 +948,12 @@ async function pumpAdoptedLogs(): Promise<void> {
       continue;
     }
     try {
+      // 日志路径解析按会话串行处理，避免并发读取同一份 cursor。
+      // eslint-disable-next-line no-await-in-loop
       const path = await adoptedLogPath(log.runId);
       for (let reads = 0; reads < 20; reads++) {
+        // 下一次读取依赖上一轮的 offset，不能并行。
+        // eslint-disable-next-line no-await-in-loop
         const range = await call(commands.fsReadRange(path, log.offset, 262_144));
         const bytes = decodeBase64(range.data);
         if (!bytes.length) break;
@@ -942,6 +1052,8 @@ interface StartRunOptions {
   launch?: RunConfig;
   /** Every output line of this run. */
   onLine?: (text: string) => void;
+  /** Every line the IDE printed in this run's console (the command line, a debug run's notes). */
+  onSystemLine?: (text: string) => void;
   /** The process exited. */
   onExit?: (exitCode: number | null, stopped: boolean) => void;
   /** Before launch tasks already ran (or must not run). */
@@ -1077,6 +1189,7 @@ async function startRunIn(
       stopped: false,
       httpPort: undefined,
       backgroundCheck: undefined,
+      watching: undefined,
     };
     const updated = session;
     useRun.setState((s) => ({
@@ -1111,6 +1224,7 @@ async function startRunIn(
   check?.own(sessionId);
   check?.signal.throwIfAborted();
   if (options.onLine) rt.lineListeners.push(options.onLine);
+  if (options.onSystemLine) rt.systemListeners.push(options.onSystemLine);
   let browserOpened = false;
   rt.lineListeners.push((line) => {
     if (config.kind === "tomcat" && /Server startup in/.test(line)) {
@@ -1141,6 +1255,7 @@ async function startRunIn(
     return getSession(sessionId) ?? null;
   }
 
+  rt.onDecodedStderr = !check && config.showOnStderr ? () => revealSession(sessionId) : undefined;
   const channel = new Channel<OutputChunk>();
   channel.onmessage = (chunk) => {
     if (runtimes.get(sessionId)?.generation !== generation) return;
@@ -1153,6 +1268,20 @@ async function startRunIn(
   };
   try {
     let launch = options.launch ?? config;
+    // Jest / Vitest "Watch for changes". Debug and derived runs (Rerun Failed, selected tests,
+    // Update Snapshot) run the tests once.
+    if (!options.launch && !baseConfig && launch.watch && launch.isTest && frameworkFor(launch) === "js") {
+      const watched = watchLaunch(launch, await packageScript(launch));
+      if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
+      if (watched) {
+        launch = watched;
+        patchSession(sessionId, { watching: true });
+      } else
+        enqueue(sessionId, {
+          kind: "system",
+          text: tx`Watch mode needs a command or script that ends with Jest or Vitest: the tests run once.\n`,
+        });
+    }
     // A Maven/Gradle configuration's own command is its build; Rebuild adds clean.
     if (!options.launch) launch = applyBuildPolicyToCommand(launch);
     // "Build and run using: Gradle": the module's Gradle build compiles and launches it.
@@ -1171,14 +1300,20 @@ async function startRunIn(
       }
       launch = resolved;
     }
-    const prepare = typeFor(launch.kind)?.prepareLaunch;
+    // `npm run` scripts running Cypress pass the test selection the way the installed Cypress takes it, too.
+    const prepare =
+      typeFor(launch.kind)?.prepareLaunch ??
+      (frameworkFor(launch) === "cypress" ? typeFor("cypress")?.prepareLaunch : undefined);
     if (prepare) {
       launch = await prepare(launch);
       if (!check && launch.kind === "tomcat") useRun.setState({ activeSession: sessionId });
       if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
     }
-    // Debug launches read the agent's output lines: never through a terminal.
-    if ((options.launch || launch.isTest) && launch.emulateTerminal) launch = { ...launch, emulateTerminal: false };
+    const machine = isFlutterMachineRun(launch);
+    if (machine) rt.stdout = flutterMachineOutput(sessionId, config);
+    // Debug launches read the agent's output lines, `flutter run --machine` speaks JSON: never through a terminal.
+    if ((options.launch || launch.isTest || machine) && launch.emulateTerminal)
+      launch = { ...launch, emulateTerminal: false };
     if (launch.emulateTerminal) rt.terminal = new TerminalOutput();
     patchSession(sessionId, { terminal: !!launch.emulateTerminal });
     let started =
@@ -1187,10 +1322,20 @@ async function startRunIn(
         : launch.isTest
           ? await gradleTestLaunch(withTestReporting(launch))
           : await gradleBootLaunch(launch);
+    if (
+      started.isTest &&
+      !started.target &&
+      started.testRunner == null &&
+      started.params?.framework !== "plugin" &&
+      frameworkFor(config) === "jvm"
+    ) {
+      started = { ...started, testRunner: "jvm" };
+    }
     if (launch.isTest && frameworkFor(launch) === "dotnet" && launch.params?.framework !== "plugin") {
       rt.dotnetReports = new DotnetReports();
       started = rt.dotnetReports.launch(started);
     }
+    if (launch.isTest && frameworkFor(launch) === "xcode") rt.xcodeReports = new XcodeReports();
     if (runtimes.get(sessionId)?.generation !== generation) return getSession(sessionId) ?? null;
     const agentNote = await remoteJavaAgentNote(started);
     if (runtimes.get(sessionId)?.generation !== generation || getSession(sessionId)?.stopped)
@@ -1280,6 +1425,7 @@ async function resolveJvmApplication(sessionId: string, config: RunConfig): Prom
       request: request.id,
       signal: request.controller.signal,
       report: say,
+      build: followLaunchBuild(request.id, tx`Build before launch: ${config.name}`, say),
       saveAll: async () => {
         await maybeEditorService()?.saveAll();
       },
@@ -1336,10 +1482,7 @@ function finishSession(sessionId: string, code: number | null) {
     void (async () => {
       if (runtimes.get(sessionId) !== rt) return;
       flush(sessionId);
-      if (rt.stdout) {
-        const text = rt.stdout.end();
-        if (text) rt.console.append({ kind: "stdout", text });
-      }
+      if (rt.stdout) for (const shown of rt.stdout.end()) rt.console.append(shown);
       rt.console.flush();
       await rt.pluginTests?.end();
       if (runtimes.get(sessionId) !== rt) return;
@@ -1354,6 +1497,15 @@ function finishSession(sessionId: string, code: number | null) {
             rt.console.append({ kind: "system", text: tx`Could not read .NET test results: ${String(e)}\n` });
           }
         }
+        if (rt.xcodeReports?.bundle) {
+          try {
+            const events = xcresultEvents(await call(commands.runXcodeTestResults(rt.xcodeReports.bundle)));
+            if (runtimes.get(sessionId) !== rt) return;
+            rt.tests.apply(events);
+          } catch (e) {
+            rt.console.append({ kind: "system", text: tx`Could not read Xcode test results: ${String(e)}\n` });
+          }
+        }
         // Surefire / Gradle print only failures and class totals: per-test results come from the XML reports.
         if (frameworkFor(session.config) === "jvm") {
           const reports = await jvmReports(session);
@@ -1366,6 +1518,15 @@ function finishSession(sessionId: string, code: number | null) {
         if (runtimes.get(sessionId) !== rt) return;
         rt.tests.finish(code);
         recordTestStates(rt.tests);
+        // The build's test task succeeded without running a test: say why instead of ending silently.
+        const ran = rt.tests.counts();
+        if (code === 0 && frameworkFor(session.config) === "jvm" && !(ran.passed + ran.failed + ran.skipped)) {
+          const why = tx(
+            "No tests ran. The build may skip them (skipTests, maven.test.skip, a disabled test task) or lack their engine: JUnit 4 tests on the JUnit Platform need junit-vintage-engine.",
+          );
+          rt.console.append({ kind: "system", text: `\n${why}\n` });
+          rt.console.flush();
+        }
       }
       patchSession(sessionId, { status: "finished", exitCode: code, endedAt: Date.now() });
       bump(sessionId);
@@ -1382,8 +1543,10 @@ function finishSession(sessionId: string, code: number | null) {
 async function jvmReports(session: RunSession): Promise<TestCaseReport[]> {
   if (!isTauri()) return [];
   try {
-    // Report files are written during the run; allow for coarse file-system timestamps.
-    return await call(commands.runTestReports(session.config.cwd ?? null, session.startedAt - 2000));
+    const { target, cwd } = session.config;
+    const run = target ? null : session.runId;
+    // Older hosts and runs without a snapshot use the existing coarse timestamp allowance.
+    return await call(commands.runTestReports(cwd ?? null, session.startedAt - 2000, run));
   } catch {
     return [];
   }
@@ -1672,6 +1835,14 @@ export function configRemoved(id: string): boolean {
   return listedConfigIds.has(id) && !useRun.getState().configs.some((c) => c.id === id);
 }
 
+/** "Rerun Automatically": a Jest / Vitest run in watch mode in the same tab; off stops the watcher. */
+export function toggleRerunAutomatically(sessionId: string) {
+  const session = getSession(sessionId);
+  if (!session) return;
+  if (session.watching && isLive(session)) void stopSession(sessionId);
+  else void startRun({ ...baseConfigOf(session), watch: true }, sessionId);
+}
+
 export function rerunSession(sessionId: string) {
   const session = getSession(sessionId);
   if (session) void startRun(rerunConfig(session), sessionId, session.baseConfig && baseConfigOf(session));
@@ -1741,8 +1912,13 @@ export async function runSelectedTests(
             ...next,
             id: `context:tests:${base.id}:${index}:${paths.map((p) => p.join("/")).join("|")}`,
           });
-    if (debug) await executeAction("run.debugConfig", config);
-    else await startRun(config, undefined, base);
+    if (debug) {
+      // oxlint-disable-next-line no-await-in-loop -- derived tests launch in order to keep tab order and shared run state consistent
+      await executeAction("run.debugConfig", config);
+    } else {
+      // oxlint-disable-next-line no-await-in-loop -- derived tests launch in order to keep tab order and shared run state consistent
+      await startRun(config, undefined, base);
+    }
   }
   return true;
 }
@@ -1755,6 +1931,68 @@ export function canRunSelectedTests(sessionId: string, nodeIds: readonly string[
   const nodes = nodeIds.map((id) => tests.get(id)).filter((n) => !!n);
   const selection = testsConfigs(baseConfigOf(session), leafTestPaths(nodes), "");
   return selection instanceof Promise ? selection.then((configs) => configs.length > 0) : selection.length > 0;
+}
+
+/** The snapshot mismatches among (or under) a session's test-tree nodes that its configuration can update. */
+function snapshotSelection(sessionId: string, nodeIds: readonly string[]) {
+  const session = getSession(sessionId);
+  const tests = runtimes.get(sessionId)?.tests;
+  if (!session || !tests || isLive(session)) return null;
+  const nodes = snapshotFailures(nodeIds.map((id) => tests.get(id)).filter((n) => !!n));
+  const paths = nodes.map((n) => n.path);
+  const base = baseConfigOf(session);
+  const name = nodes.length === 1 ? nodes[0]!.name : `${nodes.length} tests`;
+  const configs = snapshotTestConfigs(base, paths, name);
+  if (!configs.length) return null;
+  const update = snapshotUpdateArgs(
+    base,
+    paths,
+    nodes.some((n) => snapshotRunner(n) === "jest"),
+  );
+  return { session, base, paths, configs, update };
+}
+
+/** Whether Update Snapshot applies to this test-tree selection (Jest / Vitest snapshot mismatches). */
+export function canUpdateSnapshots(sessionId: string, nodeIds: readonly string[]): boolean {
+  return snapshotSelection(sessionId, nodeIds) !== null;
+}
+
+/** "Update Snapshot": reruns the selection's snapshot mismatches with `-u` in the same tab. */
+export async function updateSnapshots(sessionId: string, nodeIds: readonly string[]): Promise<boolean> {
+  const selection = snapshotSelection(sessionId, nodeIds);
+  if (!selection) return false;
+  const { session, base, paths, configs, update } = selection;
+  const derived = await Promise.all(configs.map((c) => testsBySubproject(c, paths)));
+  if (getSession(sessionId) !== session || isLive(session)) return false;
+  derived.forEach(
+    (config, index) => void startSnapshotUpdate(config, update, index === 0 ? sessionId : undefined, base),
+  );
+  return true;
+}
+
+/** Runs `config` with `update`, then keeps the tab's configuration without it: its Rerun runs the tests, not another update. */
+async function startSnapshotUpdate(config: RunConfig, update: string[], reuse: string | undefined, base: RunConfig) {
+  const started = await startRun({ ...config, args: [...config.args, ...update] }, reuse, base);
+  const current = started && getSession(started.id);
+  if (!current || current.startedAt !== started.startedAt) return;
+  const args = current.config.args;
+  if (args.slice(-update.length).join("\0") === update.join("\0"))
+    patchSession(current.id, { config: { ...current.config, args: args.slice(0, -update.length) } });
+}
+
+/** The snapshot mismatches of a gutter target in the newest finished session with a result for it. */
+export function snapshotFailuresAt(query: StateQuery): { sessionId: string; nodeIds: string[] } | null {
+  const sessions = [...useRun.getState().sessions].sort((a, b) => b.startedAt - a.startedAt);
+  for (const session of sessions) {
+    const tests = runtimes.get(session.id)?.tests;
+    const matched = tests ? targetNodes(tests.roots, query) : [];
+    if (!matched.length) continue;
+    const nodeIds = snapshotFailures(matched).map((n) => n.id);
+    return !isLive(session) && nodeIds.length && canUpdateSnapshots(session.id, nodeIds)
+      ? { sessionId: session.id, nodeIds }
+      : null;
+  }
+  return null;
 }
 
 /** Whether the console takes typed input: the process runs and its stdin is open. */
@@ -1864,9 +2102,9 @@ export function runningSessions(): RunSession[] {
   return useRun.getState().sessions.filter(isLive);
 }
 
-/** Stops everything and forgets sessions (project closed). */
-export function resetRuns() {
-  for (const s of runningSessions()) void stopSession(s.id);
+/** Stops everything (unless detaching from a persistent remote backend) and forgets sessions. */
+export function resetRuns(stopBackend = true) {
+  if (stopBackend) for (const s of runningSessions()) void stopSession(s.id);
   for (const rt of runtimes.values()) cancelFlush(rt);
   runtimes.clear();
   pendingExits.clear();
@@ -1924,6 +2162,109 @@ const SAMPLE_LINES = [
     `2026-11-05 10:42:01.${String(i % 1000).padStart(3, "0")} DEBUG 4242 --- [           main] o.s.web.servlet.DispatcherServlet        : GET "/api/orders/${i}", parameters={}`,
 ];
 
+export interface SampleConsoleOptions {
+  mode: "long" | "no-lf";
+  /** Number of long lines (`long`) or 63-char records (`no-lf`). */
+  count: number;
+  /** Items emitted per animation frame. */
+  perFrame: number;
+  /** Physical line length for `long` mode (default 10 KiB). */
+  lineLength?: number;
+  /** Existing session opened via `openSampleConsoleSession`; creates one when omitted. */
+  sessionId?: string;
+}
+
+/**
+ * Development and the performance harness only: creates and activates an empty Run
+ * console session so callers can await its mount and open UI (such as Find) before
+ * `startSampleConsoleOutput` begins streaming.
+ */
+export function openSampleConsoleSession(mode: "long" | "no-lf"): string {
+  const config: RunConfig = {
+    id: `sample-${mode}-${sessionSeq + 1}`,
+    name: `Sample ${mode}`,
+    kind: "shell",
+    command: "",
+    args: [],
+    cwd: null,
+    env: {},
+    detected: false,
+    isTest: false,
+    debugAdapter: null,
+  };
+  const session: RunSession = {
+    id: `run${++sessionSeq}`,
+    config,
+    runId: null,
+    status: "running",
+    exitCode: null,
+    startedAt: Date.now(),
+    endedAt: null,
+    stdinClosed: true,
+  };
+  const rt = newRuntime(config);
+  runtimes.set(session.id, rt);
+  useRun.setState((s) => ({ sessions: [...s.sessions, session], activeSession: session.id }));
+  bump(session.id);
+  try {
+    toolWindowService().show("run");
+  } catch {
+    /* no workbench (tests) */
+  }
+  return session.id;
+}
+
+/**
+ * Development and the performance harness only: streams either very long lines
+ * (10 KiB each, splitting across `MAX_LINE_LENGTH`) or high-rate output without
+ * newlines into a Run console session. Resolves once all output is flushed.
+ */
+export async function startSampleConsoleOutput({
+  mode,
+  count,
+  perFrame,
+  lineLength = 10_240,
+  sessionId,
+}: SampleConsoleOptions): Promise<{ lines: number; dropped: number }> {
+  const id = sessionId && runtimes.has(sessionId) ? sessionId : openSampleConsoleSession(mode);
+  const rt = runtimes.get(id)!;
+  const prefix = "target.txt:1:1 ";
+  const beginText = `${prefix}begin\n`;
+  enqueue(id, { kind: "stdout", text: beginText });
+  for (let i = 0; i < count;) {
+    // oxlint-disable-next-line no-await-in-loop -- streams one batch of sample output per frame
+    await new Promise(requestAnimationFrame);
+    const take = Math.min(perFrame, count - i);
+    let chunkText = "";
+    if (mode === "long") {
+      // Vary both head (before the 8,000-char split) and tail (after the split) per line so
+      // no two rows are identical.
+      for (let j = 0; j < take; j++) {
+        const lineNo = i + j + 1;
+        const head = `target.txt:${lineNo}:1 `;
+        const tail = ` #${lineNo}`;
+        const fill = "x".repeat(Math.max(0, lineLength - head.length - tail.length - 1));
+        chunkText += `${head}${fill}${tail}\n`;
+      }
+      chunkText += `${prefix}batch ${i}\n`;
+    } else {
+      // Keep each record at 63 chars with a unique counter so 8,000-char lines stay unique at any scale.
+      for (let j = 0; j < take; j++) {
+        const tag = String(i + j).padStart(6, "0");
+        chunkText += `${prefix}${tag} ${"x".repeat(40)} `;
+      }
+    }
+    enqueue(id, { kind: "stdout", text: chunkText });
+    i += take;
+  }
+  const doneText = "\nstream-done\n";
+  enqueue(id, { kind: "stdout", text: doneText });
+  await new Promise(requestAnimationFrame);
+  flush(id);
+  finishSession(id, 0);
+  return { lines: rt.console.size, dropped: rt.console.dropped };
+}
+
 /**
  * Development and the performance harness only: a session whose console gets
  * `lines` generated log lines (stack frames among them), `perFrame` per
@@ -1961,6 +2302,7 @@ export async function startSampleOutput(lines: number, perFrame: number): Promis
     /* no workbench (tests) */
   }
   for (let i = 0; i < lines;) {
+    // oxlint-disable-next-line no-await-in-loop -- output is paced one animation frame at a time to simulate streaming logs
     await new Promise(requestAnimationFrame);
     for (const end = Math.min(lines, i + perFrame); i < end; i++) {
       const line = SAMPLE_LINES[i % 20 === 19 ? 1 : i % 7 === 6 ? 2 : 0]!(i);

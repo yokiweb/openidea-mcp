@@ -10,7 +10,8 @@ import {
   registerOverlay,
   registerStatusItem,
 } from "@/workbench/contributions";
-import { _provideCodePreview, _provideDocumentAttacher, editorsFor } from "@/editor/api";
+import { _provideCodePreview, _provideCopyPathChooser, _provideDocumentAttacher, editorsFor } from "@/editor/api";
+import { openCopyPathChooser } from "./copyPathChooser";
 import { isUntitledUri } from "@/platform/virtualDocs";
 import { formatDocument } from "@/editor/lsp/format";
 import { chooserTitle, locationItems, pinToFind } from "@/editor/lsp/navigation";
@@ -50,6 +51,7 @@ export function activate(): void | (() => void) {
     activePath: () => ctrl.activePath(),
     activeCursor: () => ctrl.activeCursor(),
     saveAll: (opts) => ctrl.saveAll(opts),
+    copyAs: (path, target) => ctrl.copyAs(path, target),
     dirtyDocumentIds: () => [...ctrl.manager.byId.values()].filter((m) => m.getMeta().dirty).map((m) => m.doc),
     untitledDirtyDocumentIds: () =>
       [...ctrl.manager.byId.values()].filter((m) => isUntitledUri(m.path) && m.getMeta().dirty).map((m) => m.doc),
@@ -58,7 +60,7 @@ export function activate(): void | (() => void) {
     onOpenTabsChange: (fn) => useTabs.subscribe(fn),
     openTabs: () => ctrl.openTabs(),
     tabInput: (paneId, tabId) => ctrl.tabInput(paneId, tabId),
-    activeInput: () => ctrl.activeInput(),
+    activeInput: (options) => ctrl.activeInput(options),
     onActiveInputChange: (fn) => ctrl.onActiveInputChange(fn),
     closePath: (path) => ctrl.closePath(path),
     closeInput: (key) => ctrl.closeInput(key),
@@ -66,6 +68,7 @@ export function activate(): void | (() => void) {
     cancelClose: () => ctrl.cancelClose(),
     forgetSavedTabs: () => ctrl.forgetSavedTabs(),
     keepSavedTabs: () => ctrl.keepSavedTabs(),
+    flushSession: () => ctrl.saveSession(),
     documentHistory: (command) => ctrl.documentHistory(command),
     chooseDeclaration: async (targets, name, anchor) =>
       openPopup({
@@ -81,6 +84,7 @@ export function activate(): void | (() => void) {
     },
   });
   _provideDocumentAttacher((path, options) => attachDocument(ctrl.manager, path, options));
+  _provideCopyPathChooser(openCopyPathChooser);
   _provideCodePreview((path, editable) =>
     previewExtensions(path, ctrl.manager.settings()?.editor, ctrl.manager.backend, editable),
   );

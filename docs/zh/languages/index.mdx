@@ -55,7 +55,7 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 
 | 方式                   | 适用于                                                                                                                                                                                |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| npm                    | 基于 Node 的服务器，如 vtsls、Pyright、Intelephense，以及 Vue、Svelte、Astro、Angular、CSS、HTML、JSON、YAML、Bash、Dockerfile 的服务器。需要 Node.js。                               |
+| npm                    | 基于 Node 的服务器，如 vtsls、Pyright、Intelephense，以及 Vue、Svelte、Astro、MDX、Angular、CSS、Sass、HTML、JSON、YAML、Bash、Dockerfile 的服务器。需要 Node.js。                    |
 | pip 安装到私有虚拟环境 | basedpyright、ty、pyrefly、Ruff（有 `uv` 时用 `uv`）。                                                                                                                                |
 | pip 安装到私有目录     | debugpy。                                                                                                                                                                             |
 | `go install`           | gopls、Delve、sqls。需要 Go。                                                                                                                                                         |
@@ -108,6 +108,7 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 | ERB                 | `erb`              | `.erb`, `.html.erb`, `.rhtml`, `.js.erb`, `.text.erb`, …    | 是   | —           | —                                                                                                 | —                        |
 | Erlang              | `erlang`           | `.erl`, `.hrl`, `.escript`, `.app.src`                      | 是   | —           | elp                                                                                               | —                        |
 | F#                  | `fsharp`           | `.fs`, `.fsi`, `.fsx`                                       | 是   | —           | **fsautocomplete**                                                                                | **netcoredbg**           |
+| FreeMarker          | `freemarker`       | `.ftl`, `.ftlh`, `.ftlx`                                    | 是   | —           | —                                                                                                 | —                        |
 | GDScript            | `gdscript`         | `.gd`                                                       | 是   | 是          | godot                                                                                             | godot                    |
 | Git Attributes      | `gitattributes`    | `.gitattributes`                                            | —    | —           | —                                                                                                 | —                        |
 | Go                  | `go`               | `.go`                                                       | 是   | 是          | **gopls**                                                                                         | **delve**                |
@@ -126,6 +127,8 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 | Java                | `java`             | `.java`                                                     | 是   | 是          | **jdtls** → **java-analyzer** → **kmp-lsp**                                                       | **java-debug**           |
 | JavaScript          | `javascript`       | `.js`, `.mjs`, `.cjs`                                       | 是   | 是          | **vtsls** → **typescript-language-server** + **oxlint** + **biome**                               | **js-debug**             |
 | JavaScript JSX      | `javascriptreact`  | `.jsx`                                                      | 是   | 是          | **vtsls** → **typescript-language-server** + **oxlint** + **biome**                               | **js-debug**             |
+| Jinja2 Template     | `jinja`            | `.jinja`, `.jinja2`, `.j2`                                  | 是   | —           | —                                                                                                 | —                        |
+| Jinja2 HTML         | `jinja-html`       | `.html.j2`、`.html.jinja`、`.html.jinja2`                   | 是   | 是          | **vscode-html-language-server**                                                                   | —                        |
 | JSON                | `json`             | `.json`, `.geojson`, `.topojson`, `.webmanifest`, `.har`, … | 是   | 是          | **vscode-json-language-server** + **biome**                                                       | —                        |
 | JSON with Comments  | `jsonc`            | `.jsonc`, `.code-workspace`, `.code-snippets`               | 是   | 是          | **vscode-json-language-server** + **biome**                                                       | —                        |
 | JSP                 | `jsp`              | `.jsp`, `.jspx`, `.jspf`, `.jsph`, `.tag`, …                | 是   | —           | —                                                                                                 | —                        |
@@ -137,13 +140,14 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 | Lua                 | `lua`              | `.lua`, `.luau`, `.rockspec`                                | 是   | 是          | **lua-language-server**                                                                           | —                        |
 | Makefile            | `makefile`         | `.mk`, `.mak`, `.make`                                      | 是   | 是          | —                                                                                                 | —                        |
 | Markdown            | `markdown`         | `.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`, …            | 是   | 是          | **marksman**                                                                                      | —                        |
+| MDX                 | `mdx`              | `.mdx`                                                      | 是   | 是          | **mdx-language-server**                                                                           | —                        |
 | Nix                 | `nix`              | `.nix`                                                      | 是   | 是          | nil → nixd                                                                                        | —                        |
 | Objective-C         | `objective-c`      | `.m`                                                        | 是   | —           | **clangd**                                                                                        | lldb-dap                 |
 | Objective-C++       | `objective-cpp`    | `.mm`                                                       | 是   | —           | **clangd**                                                                                        | lldb-dap                 |
 | OCaml               | `ocaml`            | `.ml`, `.mll`, `.mly`                                       | 是   | 是          | ocamllsp                                                                                          | ocamlearlybird           |
 | OCaml Interface     | `ocaml.interface`  | `.mli`                                                      | 是   | 是          | ocamllsp                                                                                          | —                        |
 | Perl                | `perl`             | `.pl`, `.pm`, `.pod`, `.psgi`, `.cgi`                       | 是   | —           | **perlnavigator**                                                                                 | —                        |
-| PHP                 | `php`              | `.php`, `.phtml`, `.php3`, `.php4`, `.php5`, …              | 是   | 是          | **intelephense** → phpactor → **phoxite** + **laravel-lsp**                                       | **php-debug**            |
+| PHP                 | `php`              | `.php`, `.phtml`, `.php3`, `.php4`, `.php5`, …              | 是   | 是          | **intelephense** → phpactor → **phoxite** → devsense-php-ls + **laravel-lsp**                     | **php-debug**            |
 | Plain Text          | `plaintext`        | `.txt`, `.text`                                             | —    | —           | —                                                                                                 | —                        |
 | PowerShell          | `powershell`       | `.ps1`, `.psm1`, `.psd1`, `.pssc`, `.psrc`                  | 是   | —           | powershell-editor-services                                                                        | —                        |
 | Prisma              | `prisma`           | `.prisma`                                                   | 是   | 是          | **prisma-language-server**                                                                        | —                        |
@@ -154,7 +158,7 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 | reStructuredText    | `restructuredtext` | `.rst`                                                      | 是   | —           | —                                                                                                 | —                        |
 | Ruby                | `ruby`             | `.rb`, `.rake`, `.gemspec`, `.ru`, `.rbi`, …                | 是   | 是          | **ruby-lsp** → **solargraph**                                                                     | rdbg                     |
 | Rust                | `rust`             | `.rs`                                                       | 是   | 是          | **rust-analyzer**                                                                                 | **codelldb**             |
-| Sass                | `sass`             | `.sass`                                                     | 是   | —           | —                                                                                                 | —                        |
+| Sass                | `sass`             | `.sass`                                                     | 是   | —           | **some-sass-language-server**                                                                     | —                        |
 | Scala               | `scala`            | `.scala`, `.sc`, `.sbt`, `.mill`                            | 是   | 是          | metals                                                                                            | —                        |
 | SCSS                | `scss`             | `.scss`                                                     | 是   | —           | **vscode-css-language-server** + **stylelint**                                                    | —                        |
 | Shell Script        | `shellscript`      | `.sh`, `.bash`, `.zsh`, `.ksh`, `.ash`, …                   | 是   | 是          | **bash-language-server**                                                                          | **bash-debug**           |
@@ -175,7 +179,7 @@ IDE 安装工具从不需要 `sudo`。工具装在本地数据目录下 IDE 自�
 
 说明：
 
-- **C、C++、Objective-C、Swift**：`lldb-dap` 随 LLVM 或 Xcode 提供。C 和 C++ 也可以用 **CodeLLDB** 或 GDB 14 及以上版本调试，见 [C 与 C++](/zh/languages/cpp)。
+- **C、C++、Objective-C、Swift**：`lldb-dap` 随 LLVM 或 Xcode 提供。C 和 C++ 也可以用 **CodeLLDB** 或 GDB 14 及以上版本调试，见 [C 与 C++](/zh/languages/cpp)。Swift 和 Xcode 项目见 [Swift](/zh/languages/swift)。
 - **Ruby**：`rdbg` 来自 `debug` gem。
 - **GDScript**：语言服务器和调试器就是 Godot 编辑器本身，见 [Godot](/zh/languages/godot)。
 - **Arduino**：需要 Arduino IDE 2（包含 Arduino Language Server、Arduino CLI 和 clangd）。

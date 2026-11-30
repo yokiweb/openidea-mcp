@@ -86,8 +86,10 @@ pub(crate) fn discover(path: &Path) -> IdeResult<Option<Repo>> {
         inner: std::sync::Mutex::new(cache),
         ignored: Default::default(),
         cli_status: Default::default(),
+        stale: std::sync::atomic::AtomicBool::new(false),
         automatic_shelf: Default::default(),
         log_index: Default::default(),
+        ref_decorations: Default::default(),
         log_signatures: Default::default(),
         conflict_mutation: Default::default(),
         amend_recovery: Default::default(),
@@ -112,10 +114,36 @@ pub(crate) fn absolute(p: &Path) -> IdeResult<PathBuf> {
 }
 
 impl Repo {
+    pub(crate) fn stale_error(&self) -> IdeError {
+        IdeError::unavailable(format!("git repository is no longer valid: {}", self.root.display()))
+    }
+
+    /// Verifies that the worktree root and its git directory exist on disk. A missing one marks
+    /// the repository stale and is logged once; when both are back (a drive reconnected, `git
+    /// worktree repair`), the mark is cleared, so a stale repository costs two `stat`s per check.
+    pub(crate) fn check_valid(&self) -> IdeResult<()> {
+        use std::sync::atomic::Ordering;
+        if self.root.is_dir() && self.git_dir.is_dir() {
+            if self.stale.swap(false, Ordering::AcqRel) {
+                tracing::info!("git repository is valid again: {}", self.root.display());
+            }
+            return Ok(());
+        }
+        if !self.stale.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "git repository is no longer valid, skipping it until it is back: worktree {}, git dir {}",
+                self.root.display(),
+                self.git_dir.display()
+            );
+        }
+        Err(self.stale_error())
+    }
+
     /// A thread-local gitoxide handle; reopened when configuration or packed refs change.
     /// gitoxide's packed-ref snapshot only reloads for a newer mtime, which a replacement may preserve.
     pub(crate) fn gix(&self) -> IdeResult<gix::Repository> {
         let _scope = self.execution_scope();
+        self.check_valid()?;
         if !self.execution_allowed.load(std::sync::atomic::Ordering::Acquire) {
             return gix::open_opts(&self.git_dir, gix::open::Options::default().filter_config_section(|_| false))
                 .map_err(gx);
@@ -130,7 +158,13 @@ impl Repo {
                     cache.stamp = now;
                     cache.pack_stamp = pack_now;
                 }
-                Err(e) => tracing::warn!("reopening repository failed: {e}"),
+                Err(e) => {
+                    // Retried on the next change, not on every call (which flooded the log).
+                    cache.stamp = now;
+                    cache.pack_stamp = pack_now;
+                    self.check_valid()?;
+                    tracing::warn!("reopening repository failed: {e}");
+                }
             }
         }
         let mut repo = cache.repo.to_thread_local();
@@ -161,6 +195,29 @@ impl Repo {
         blob_at(&repo, &indexed, rev)
     }
 
+    /// Raw bytes of the selected commit or index entry, bounded before loading its blob.
+    pub fn file_bytes_at_bounded(&self, path: &Path, rev: &str, max: usize) -> IdeResult<Option<Vec<u8>>> {
+        let _scope = self.execution_scope();
+        let repo = self.gix()?;
+        let given = self.given_rel_path(path)?;
+        let indexed = self.index_spelling(given.clone());
+        let Some((mode, id)) = revision_entry(&repo, &given, &indexed, rev)? else { return Ok(None) };
+        if !mode.is_blob_or_symlink() {
+            return Ok(None);
+        }
+        if let Some(header) = repo.try_find_header(id).map_err(gx)? {
+            if header.size() > max as u64 {
+                return Err(IdeError::invalid(format!("{} is too large to preview", path.display())));
+            }
+            return Ok(Some(repo.find_object(id).map_err(gx)?.detach().data));
+        }
+        // A partial clone may only have the tree. Keep Git's on-demand fetch under
+        // the repository's execution policy and cap the bytes captured from it.
+        let args = ["cat-file", "blob", &id.to_string()];
+        let out = crate::cli::run_bounded(self.root(), &args, &ide_core::CancellationToken::new(), max)?;
+        Ok(Some(out.stdout))
+    }
+
     pub fn diff_entry_at(&self, path: &Path, rev: &str) -> IdeResult<Option<DiffEntry>> {
         let _scope = self.execution_scope();
         let repo = self.gix()?;
@@ -182,14 +239,7 @@ impl Repo {
                 .and_then(|child| child.head().ok()?.1);
             return Ok(Some(DiffEntry { mode: "160000".into(), gitlink }));
         }
-        let entry = if !rev.starts_with(':') && indexed != given {
-            match entry_at(&repo, &given, rev)? {
-                Some(entry) => Some(entry),
-                None => entry_at(&repo, &indexed, rev)?,
-            }
-        } else {
-            entry_at(&repo, &indexed, rev)?
-        };
+        let entry = revision_entry(&repo, &given, &indexed, rev)?;
         Ok(entry.map(|(mode, id)| DiffEntry {
             mode: format!("{:o}", mode.value()),
             gitlink: mode.is_commit().then(|| id.to_string()),
@@ -331,6 +381,22 @@ pub(crate) fn worktree_mode(root: &Path, rel: &str) -> IdeResult<Option<String>>
 /// `160000`…), `None` when the path is absent there. Same `rev` rules as [`blob_at`].
 pub(crate) fn mode_at(repo: &gix::Repository, rel: &str, rev: &str) -> IdeResult<Option<String>> {
     Ok(entry_at(repo, rel, rev)?.map(|(mode, _)| format!("{:o}", mode.value())))
+}
+
+/// Prefer the spelling in the revision to a later case-only rename in the index.
+fn revision_entry(
+    repo: &gix::Repository,
+    given: &str,
+    indexed: &str,
+    rev: &str,
+) -> IdeResult<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>> {
+    if !rev.starts_with(':')
+        && indexed != given
+        && let Some(entry) = entry_at(repo, given, rev)?
+    {
+        return Ok(Some(entry));
+    }
+    entry_at(repo, indexed, rev)
 }
 
 fn entry_at(

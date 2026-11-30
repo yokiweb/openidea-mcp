@@ -15,6 +15,7 @@ import type {
   MarketPlugin,
   PluginIcon as PluginIconData,
   PluginInfo,
+  PluginNetSetting,
   PluginStatus,
 } from "@/bindings";
 import {
@@ -35,7 +36,7 @@ import {
   type MenuItem,
   T,
 } from "@/ui";
-import { RISK_LABEL, sortByRisk, capabilityDescription } from "./consent";
+import { CapabilityReason, RISK_LABEL, sortByRisk, capabilityDescription } from "./consent";
 import { pluginIconName } from "./pluginIcon";
 import { formatDownloads, groupMarket, isExample, monogram, suggestedFor, suggestionPaths } from "./market";
 import { projectHas } from "./workspaceContains";
@@ -56,10 +57,13 @@ import {
   setAllInstalledEnabled,
   setPluginCapability,
   revokePluginNetHost,
+  approvePluginNetSetting,
+  forgetPluginNetSetting,
   setPluginEnabled,
   uninstallPlugin,
   updateAllPlugins,
   usePlugins,
+  PERMISSIONS_FOCUS,
 } from "./store";
 import { useProject } from "@/platform/project";
 import { openExternalUrl } from "@/platform/openUrl";
@@ -70,7 +74,8 @@ import { createPortal } from "react-dom";
 import styles from "./PluginsPage.module.css";
 import { pluginsBackend } from "./backend";
 import { confirm } from "@/workbench/messages";
-import { tx } from "@/platform/i18n";
+import { tx, useI18n } from "@/platform/i18n";
+import { PluginMarkdown, localizePluginText } from "./pluginMarkdown";
 
 const STATUS: Record<
   PluginStatus,
@@ -121,14 +126,26 @@ export function filterPlugins(plugins: readonly PluginInfo[], query: string): Pl
   const q = query.trim().toLowerCase();
   if (!q) return [...plugins];
   return plugins.filter((p) =>
-    matches([p.name, p.id, p.description, ...p.authors, ...p.contributions.map((c) => c.label)], q),
+    matches(
+      [
+        p.name,
+        p.id,
+        p.description,
+        ...Object.values(p.descriptionLocales ?? {}),
+        ...p.authors,
+        ...p.contributions.map((c) => c.label),
+      ],
+      q,
+    ),
   );
 }
 
 export function filterCatalog(catalog: readonly CatalogPlugin[], query: string): CatalogPlugin[] {
   const q = query.trim().toLowerCase();
   if (!q) return [...catalog];
-  return catalog.filter((p) => matches([p.name, p.id, p.description, ...p.authors], q));
+  return catalog.filter((p) =>
+    matches([p.name, p.id, p.description, ...Object.values(p.descriptionLocales ?? {}), ...p.authors], q),
+  );
 }
 
 /** What the Available tab offers for a catalog package given what is installed. */
@@ -338,9 +355,9 @@ function CatalogRow({ entry, selected, onSelect }: { entry: CatalogPlugin; selec
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, anchor, children }: { title: string; anchor?: string; children: ReactNode }) {
   return (
-    <section className={styles.section} aria-label={title}>
+    <section className={styles.section} aria-label={title} data-anchor={anchor}>
       <h3 className={styles.sectionTitle}>{title}</h3>
       {children}
     </section>
@@ -438,8 +455,8 @@ function DetailTabs({ notes, overview }: { notes: string | null; overview: React
       />
       {tab === "overview" ? (
         overview
-      ) : notes ? (
-        <pre className={styles.notes}>{notes.trim()}</pre>
+      ) : notes?.trim() ? (
+        <PluginMarkdown text={notes} className={styles.notes} />
       ) : (
         <p className={styles.muted}>
           <T>This version has no release notes.</T>
@@ -488,6 +505,7 @@ function CapabilityRow({ cap, children, program }: { cap: CapabilityInfo; childr
         <Badge tone={RISK_LABEL[cap.risk].tone}>{RISK_LABEL[cap.risk].label}</Badge>
       </div>
       <p className={styles.capabilityDescription}>{capabilityDescription(cap)}</p>
+      <CapabilityReason cap={cap} />
       {program}
     </li>
   );
@@ -567,7 +585,7 @@ function ProgramPermission({ plugin, cap, disabled }: { plugin: PluginInfo; cap:
 }
 
 function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean }) {
-  if (plugin.capabilities.length === 0 && plugin.netHosts.length === 0) {
+  if (plugin.capabilities.length === 0 && plugin.netHosts.length === 0 && plugin.netSettings.length === 0) {
     return (
       <div className={styles.muted}>
         <T>No special permissions.</T>
@@ -600,7 +618,70 @@ function CapabilityList({ plugin, busy }: { plugin: PluginInfo; busy: boolean })
       {plugin.netHosts.map((host) => (
         <NetHostRow key={host} plugin={plugin} host={host} disabled={busy || !confirmed} />
       ))}
+      {plugin.netSettings.map((entry) => (
+        <NetSettingRow
+          key={`${entry.setting}:${entry.http}`}
+          plugin={plugin}
+          entry={entry}
+          disabled={busy || !confirmed}
+        />
+      ))}
     </ul>
+  );
+}
+
+/** A host a `net:setting:<key>` grant approved in Settings, or the pending one to approve. */
+function NetSettingRow({
+  plugin,
+  entry,
+  disabled,
+}: {
+  plugin: PluginInfo;
+  entry: PluginNetSetting;
+  disabled: boolean;
+}) {
+  const label = entry.http ? `net.http:setting:${entry.setting}` : `net:setting:${entry.setting}`;
+  const pending = entry.pending;
+  return (
+    <li className={styles.capabilityItem}>
+      <div className={styles.capabilityHeader}>
+        <span className={styles.mono}>{label}</span>
+        <Badge tone={RISK_LABEL.medium.tone}>{RISK_LABEL.medium.label}</Badge>
+      </div>
+      {pending ? (
+        <>
+          <p className={styles.capabilityDescription}>
+            {entry.http
+              ? tx`The “${entry.setting}” setting now holds ${entry.pending}. Approving connects over unencrypted HTTP.`
+              : tx`The “${entry.setting}” setting now holds ${entry.pending}. Approve it to let the plugin connect.`}
+          </p>
+          <div className={styles.programPermission}>
+            <Button
+              disabled={disabled}
+              onClick={() => void approvePluginNetSetting(plugin.id, entry.setting, entry.http, pending)}
+            >
+              {tx("Approve")}
+            </Button>
+          </div>
+        </>
+      ) : (
+        entry.host && (
+          <>
+            <p className={styles.capabilityDescription}>
+              {tx`The host set in the “${entry.setting}” setting, on any port. Remove it to leave it unapproved.`}
+            </p>
+            <div className={styles.programPermission}>
+              <Button
+                disabled={disabled}
+                onClick={() => void forgetPluginNetSetting(plugin.id, entry.setting, entry.http)}
+              >
+                {tx("Remove")}
+              </Button>
+            </div>
+          </>
+        )
+      )}
+    </li>
   );
 }
 
@@ -709,6 +790,8 @@ function authorContacts(entries: readonly string[]) {
 }
 
 function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
+  const locale = useI18n((s) => s.locale);
+  const t = usePluginT(plugin.id);
   const busy = usePlugins((s) => !!s.busy[plugin.id]);
   const installing = usePlugins((s) => s.installing);
   const update = useMarketUpdate(plugin);
@@ -717,6 +800,10 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const { authors, emails } = authorContacts(plugin.authors);
   const author = vendorOf(authors) || plugin.publisher;
+  const description =
+    localizePluginText(null, plugin.descriptionLocales, locale) ?? (plugin.description ? t(plugin.description) : null);
+  const notes =
+    localizePluginText(null, plugin.changeNotesLocales, locale) ?? (plugin.changeNotes ? t(plugin.changeNotes) : null);
   const toggle = (
     <Button
       variant={plugin.enabled ? "secondary" : "primary"}
@@ -734,7 +821,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
           {plugin.error}
         </div>
       )}
-      {plugin.description && <p className={styles.description}>{plugin.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
 
       <dl className={styles.facts}>
         <dt>
@@ -798,7 +885,7 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
 
       <Relations plugin={plugin} />
 
-      <Section title="Permissions">
+      <Section title="Permissions" anchor="permissions">
         <CapabilityList plugin={plugin} busy={busy} />
       </Section>
 
@@ -896,12 +983,15 @@ function InstalledDetails({ plugin }: { plugin: PluginInfo }) {
           </div>
         )}
       </header>
-      <DetailTabs notes={plugin.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
 
 function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.changeNotes, entry.changeNotesLocales, locale);
   const contributes = entry.contributions.map((c) => `${pointTitle(c.point)}: ${c.count}`);
   const overview = (
     <>
@@ -910,7 +1000,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           {entry.problem}
         </div>
       )}
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
           <T>ID:</T>
@@ -964,7 +1054,7 @@ function CatalogDetails({ entry }: { entry: CatalogPlugin }) {
           <span className={styles.version}>{entry.version}</span>
         </div>
       </header>
-      <DetailTabs notes={entry.changeNotes} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1246,11 +1336,14 @@ function MarketDetails({
   suggestedBy: string | undefined;
   onInstalled: (id: string) => void;
 }) {
+  const locale = useI18n((s) => s.locale);
+  const description = localizePluginText(entry.description, entry.descriptionLocales, locale);
+  const notes = localizePluginText(entry.notes, entry.notesLocales, locale);
   const example = isExample(entry);
   const { authors, emails } = authorContacts(entry.authors ?? []);
   const overview = (
     <>
-      {entry.description && <p className={styles.description}>{entry.description}</p>}
+      {description && <PluginMarkdown text={description} className={styles.description} />}
       <dl className={styles.facts}>
         <dt>
           <T>ID:</T>
@@ -1353,7 +1446,7 @@ function MarketDetails({
           <span>{tx`Suggested because this project has ${suggestedBy}.`}</span>
         </p>
       )}
-      <DetailTabs notes={entry.notes ?? null} overview={overview} />
+      <DetailTabs notes={notes} overview={overview} />
     </div>
   );
 }
@@ -1442,6 +1535,25 @@ export function PluginsPage({ initialTab = "marketplace" }: { initialTab?: Tab }
   const dev = shown.filter((p) => p.source === "dev");
   const linked = shown.filter((p) => p.source === "linked");
   const selected = shown.find((p) => p.id === selectedId) ?? shown[0] ?? null;
+
+  // `settings.open-permissions`: select the plugin, then bring its Permissions into view.
+  const [revealPermissionsOf, setRevealPermissionsOf] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus?.startsWith(PERMISSIONS_FOCUS)) return;
+    const id = focus.slice(PERMISSIONS_FOCUS.length);
+    consume();
+    setTab("installed");
+    setQuery("");
+    setSelectedId(id);
+    setRevealPermissionsOf(id);
+  }, [focus, consume]);
+  useEffect(() => {
+    if (!revealPermissionsOf || selected?.id !== revealPermissionsOf) return;
+    const section = pageRef.current?.querySelector('[data-anchor="permissions"]');
+    if (!section) return;
+    section.scrollIntoView({ block: "start" });
+    setRevealPermissionsOf(null);
+  }, [revealPermissionsOf, selected?.id]);
 
   // Local packages have no categories: shown only without a category filter.
   const catalogShown = useMemo(

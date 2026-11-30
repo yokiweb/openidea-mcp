@@ -24,10 +24,11 @@ const ms = (key: string, max = 5000) => ({ kind: "number" as const, key, min: 0,
 export function useLanguages(): Array<{ id: string; name: string }> {
   const [langs, setLangs] = useState<Array<{ id: string; name: string }>>([]);
   useEffect(() => {
-    if (!isTauri()) return;
     let live = true;
-    void commands
-      .languages()
+    const languages = isTauri()
+      ? commands.languages()
+      : import("@/editor/core/backend").then(({ docBackend }) => docBackend().languages());
+    void languages
       .then(
         (list) =>
           live && setLangs(list.map((l) => ({ id: l.id, name: l.name })).sort((a, b) => a.name.localeCompare(b.name))),
@@ -76,6 +77,17 @@ function LanguageChecks({ k, label, disabled }: { k: string; label: string; disa
 function BreadcrumbLanguages() {
   const [show] = useSetting<boolean>(`${P}.breadcrumbs.show`);
   return <LanguageChecks k={`${P}.breadcrumbs.disabledLanguages`} label="Show breadcrumbs for:" disabled={!show} />;
+}
+
+function StickyLanguages() {
+  const [show] = useSetting<boolean>(`${P}.stickyScroll`);
+  return (
+    <LanguageChecks
+      k={`${P}.codeEditing.stickyLinesDisabledLanguages`}
+      label="Show sticky lines for:"
+      disabled={!show}
+    />
+  );
 }
 
 function InlayLanguages() {
@@ -174,6 +186,23 @@ const GENERAL = editorPage({
           options: [
             { value: "center", label: "Prefer scrolling editor canvas to keep caret line centered" },
             { value: "minimize", label: "Prefer moving caret line to minimize editor scrolling" },
+          ],
+        },
+      ],
+    },
+    {
+      title: "Gutter",
+      items: [
+        {
+          t: "check",
+          key: `${P}.general.highlightModifiedLines`,
+          label: "Highlight modified lines in the gutter",
+          children: [
+            {
+              t: "check",
+              key: `${P}.general.highlightModifiedLinesInScrollbar`,
+              label: "Highlight modified lines in error stripe on the scrollbar",
+            },
           ],
         },
       ],
@@ -512,6 +541,7 @@ const FOLDING = editorPage({
         { t: "check", key: `${P}.folding.fileHeader`, label: "File header" },
         { t: "check", key: `${P}.folding.imports`, label: "Imports" },
         { t: "check", key: `${P}.folding.docComments`, label: "Documentation comments" },
+        { t: "check", key: `${P}.folding.goShortBlocks`, label: "Short Go error guards and case clauses" },
       ],
     },
   ],
@@ -776,7 +806,20 @@ const SMART_KEYS = editorPage({
   id: "editor.general.smartKeys",
   title: "Smart Keys",
   order: 9,
-  keywords: ["brackets", "quotes", "home", "camel humps", "paste", "indent", "semicolon"],
+  keywords: [
+    "brackets",
+    "quotes",
+    "home",
+    "camel humps",
+    "copy",
+    "cut",
+    "clipboard",
+    "line",
+    "paste",
+    "whitespace",
+    "indent",
+    "semicolon",
+  ],
   sections: [
     {
       items: [
@@ -803,6 +846,35 @@ const SMART_KEYS = editorPage({
           hint: "In foo(bar|), typing ; gives foo(bar);|. Only when nothing but ) follows the caret; not in for headers, strings or comments.",
         },
         { t: "check", key: `${P}.smartKeys.simultaneousTagEditing`, label: "Simultaneous <tag></tag> editing" },
+      ],
+    },
+    {
+      title: "Line Copy and Paste",
+      items: [
+        {
+          t: "check",
+          key: `${P}.smartKeys.copyLineWhenNoSelection`,
+          label: "Don't copy/cut the current line when invoking Copy or Cut with no selection",
+          invert: true,
+          children: [
+            {
+              t: "check",
+              key: `${P}.smartKeys.selectCopiedLine`,
+              label: "Don't select the copied line after invoking Copy with no selection",
+              invert: true,
+            },
+          ],
+        },
+        {
+          t: "select",
+          key: `${P}.smartKeys.linePasteMode`,
+          label: "When pasting a line copied with no selection",
+          options: [
+            { value: "above", label: "Paste above the caret line" },
+            { value: "caret", label: "Paste at the caret line" },
+            { value: "trim", label: "Trim if pasted in the middle of a line" },
+          ],
+        },
       ],
     },
     {
@@ -882,7 +954,7 @@ const STICKY = editorPage({
   id: "editor.general.stickyLines",
   title: "Sticky Lines",
   order: 10,
-  keywords: ["sticky scroll"],
+  keywords: ["sticky scroll", "Markdown"],
   sections: [
     {
       items: [
@@ -894,6 +966,7 @@ const STICKY = editorPage({
             { t: "number", key: `${P}.codeEditing.stickyLinesMax`, label: "Maximum number of lines", min: 1, max: 20 },
           ],
         },
+        { t: "custom", label: "Show sticky lines for:", keywords: ["languages"], component: StickyLanguages },
       ],
     },
   ],

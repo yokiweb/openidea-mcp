@@ -139,7 +139,68 @@ pub struct BlameLine {
 pub struct BlockHistory {
     /// The selected lines in HEAD (0-based, inclusive); None when none of them is committed.
     pub head_lines: Option<(u32, u32)>,
+    /// Those lines as HEAD has them, each ending with `\n`; None from servers that predate it.
+    #[serde(default)]
+    pub head: Option<String>,
     pub revisions: Vec<BlockRevision>,
+}
+
+/// The commit and line range used by every query in one selection history tab.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockHistoryAnchor {
+    pub commit: String,
+    pub lines: (u32, u32),
+}
+
+/// The revision list and its eagerly loaded diffs. `diffs` holds the first revisions
+/// (all of them for small selections or short histories); `rest` holds the headers of
+/// any remaining revisions, whose diffs load on navigation.
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockHistorySummary {
+    pub anchor: Option<BlockHistoryAnchor>,
+    /// The selected lines as HEAD has them, each ending with `\n`.
+    #[serde(default)]
+    pub head: Option<String>,
+    pub diffs: Vec<BlockRevision>,
+    pub rest: Vec<BlockRevisionSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockRevisionSummary {
+    pub id: String,
+    pub short_id: String,
+    pub author: String,
+    pub email: String,
+    pub time_ms: f64,
+    pub summary: String,
+    /// Line ranges `git log -L` followed in this commit, so its diff can be read starting
+    /// here instead of re-walking from the anchor; empty for diff-less commits (merges),
+    /// None when the path cannot be passed back to Git (not UTF-8).
+    pub ranges: Option<Vec<BlockSpotRange>>,
+}
+
+/// Where a selection history row's diff comes from: the line ranges `git log -L` followed
+/// in that commit, so its diff can be read starting there instead of walking down from the
+/// anchor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockRevisionSpot {
+    pub id: String,
+    /// The ranges in this commit; empty when Git shows the commit without a diff (a merge).
+    /// None when they cannot be passed back to Git (a path that is not UTF-8).
+    pub ranges: Option<Vec<BlockSpotRange>>,
+}
+
+/// Lines `start..=end` (1-based) of `path` (repository-relative) in a commit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockSpotRange {
+    pub path: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// A commit that changed the block, with the block in its first parent and in it.
@@ -933,12 +994,15 @@ mod ignore;
 mod index_writes;
 mod log_index;
 mod manage;
+mod metadata_watch;
+pub use metadata_watch::MetadataWatch;
 mod ops;
 mod patch;
 mod preserve;
 mod push_preview;
 mod push_report;
 mod rebase_editor;
+mod ref_decorations;
 mod worktree_config;
 pub use ops::UNSTAGED_CHANGES_PREVENT_REBASE;
 mod incoming;
@@ -947,13 +1011,16 @@ mod remotes;
 mod repo;
 pub use repo::DiffEntry;
 mod roots;
+pub mod settings_repo;
 pub use compare::{CompareResult, CompareScope, RepositoryComparison, WorkingTreeChange};
+mod lfs;
 pub mod shelf;
 mod signing;
 mod staged_text;
 mod status;
 mod submodules;
 pub use index_writes::is_own_index_write;
+pub use lfs::LfsStatus;
 pub use submodules::SubmoduleRollbackSource;
 mod text_encoding;
 mod write;
@@ -982,7 +1049,7 @@ pub use rebase_editor::{
 };
 pub use remotes::{FetchReport, Remote};
 pub use roots::{ProjectUpdateTarget, Repos};
-pub use signing::{GitSigningConfig, GitSigningEdit, GpgSigningKey};
+pub use signing::{GitSigningConfig, GitSigningEdit, GpgSigningKey, SshSigningKey};
 pub use staged_text::{StagedText, StagedTextEdit, StagingLineHunk, StagingLineHunks};
 
 fn clone_args(url: &str, dest: &str, depth: Option<u32>, recurse_submodules: bool) -> IdeResult<Vec<String>> {
@@ -1076,8 +1143,11 @@ pub struct Repo {
     ignored: std::sync::RwLock<IgnoredNames>,
     /// Working-tree status from `git status` instead of gitoxide.
     cli_status: std::sync::atomic::AtomicBool,
+    /// Set once the worktree or its git directory is no longer valid so callers stop retrying it.
+    stale: std::sync::atomic::AtomicBool,
     automatic_shelf: std::sync::RwLock<Option<shelf::AutomaticShelf>>,
     log_index: std::sync::Mutex<log_index::LogIndex>,
+    ref_decorations: std::sync::Mutex<ref_decorations::RefDecorations>,
     log_signatures: std::sync::Mutex<history::LogSignatureCache>,
     conflict_mutation: std::sync::Mutex<()>,
     amend_recovery: std::sync::Mutex<Option<commit_rewrite::PendingAmend>>,
@@ -1106,6 +1176,10 @@ impl Repo {
     pub fn root(&self) -> &Path {
         let _scope = self.execution_scope();
         &self.root
+    }
+    /// Whether this repository's worktree or git directory has been detected as missing/invalid.
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Acquire)
     }
     /// git's own folders for this worktree: its git dir and the common one (they differ for a
     /// linked worktree, whose `.git` file points into the main repository).
@@ -1137,11 +1211,9 @@ impl Repo {
     /// dirty-scope refresh after a watcher batch. An empty list is the full status.
     pub fn status_paths(&self, paths: &[PathBuf]) -> IdeResult<Vec<FileStatus>> {
         let _scope = self.execution_scope();
-        // Restricted Mode starts no program of the repository, and the scoped read is `git status`
-        // with a pathspec: answer with the full gitoxide status instead.
-        if !self.execution_allowed.load(std::sync::atomic::Ordering::Acquire) {
-            return status::status(self);
-        }
+        // Restricted Mode reads this through git too: `cli::command` strips what the repository's
+        // config could run, and the status call empties its clean/process filters. The full
+        // gitoxide status it used to answer with walked the whole tree for one changed file.
         if paths.is_empty() {
             return status::status_paths(self, &[]);
         }
@@ -1293,6 +1365,44 @@ impl Repo {
         let _scope = self.execution_scope();
         block_history::block_history(self, path, current_text, lines, encoding, cancel)
     }
+    /// History for Selection summary: streams `git log -L` once, returning the initial diff
+    /// batch (or all diffs while within the inline byte budget) plus headers and spots for
+    /// any remaining revisions.
+    pub fn block_history_summary(
+        &self,
+        path: &Path,
+        current_text: Option<&str>,
+        lines: (u32, u32),
+        encoding: impl Into<TextEncoding>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<BlockHistorySummary> {
+        let _scope = self.execution_scope();
+        block_history::summary(self, path, current_text, lines, encoding.into(), cancel)
+    }
+    /// Diffs for up to four revisions starting at `index` from `anchor`.
+    pub fn block_history_revisions(
+        &self,
+        path: &Path,
+        anchor: &BlockHistoryAnchor,
+        index: u32,
+        commits: &[String],
+        encoding: impl Into<TextEncoding>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<Vec<BlockRevision>> {
+        let _scope = self.execution_scope();
+        block_history::revisions(self, path, anchor, index, commits, encoding.into(), cancel)
+    }
+    /// Diffs for up to four revisions from their spots, each read starting at its own
+    /// commit: the same diffs as [`Self::block_history_revisions`] in constant time.
+    pub fn block_history_revisions_at(
+        &self,
+        spots: &[BlockRevisionSpot],
+        encoding: impl Into<TextEncoding>,
+        cancel: &CancellationToken,
+    ) -> IdeResult<Vec<BlockRevision>> {
+        let _scope = self.execution_scope();
+        block_history::revisions_at(self, spots, encoding.into(), cancel)
+    }
     /// Commits newest-first in topological order (children before parents).
     ///
     /// `branch` is any revision; when absent, HEAD plus all local and remote branches are
@@ -1326,10 +1436,15 @@ impl Repo {
     /// Reference names and peeled commit ids, including tags and detached HEAD.
     pub fn log_refs(&self) -> IdeResult<std::collections::BTreeMap<String, String>> {
         let repo = self.gix()?;
-        Ok(history::decorations(&repo)?
-            .into_iter()
-            .flat_map(|(id, names)| names.into_iter().map(move |name| (name, id.to_string())))
-            .collect())
+        let (decorations, _) = self.ref_decorations(&repo)?;
+        let mut refs = std::collections::BTreeMap::new();
+        for (id, names) in decorations.iter() {
+            let id = id.to_string();
+            for name in names {
+                refs.insert(name.clone(), id.clone());
+            }
+        }
+        Ok(refs)
     }
     pub fn log_users(&self) -> IdeResult<Vec<String>> {
         let _scope = self.execution_scope();
@@ -1486,7 +1601,8 @@ impl Repo {
     /// Local and remote branches; the current branch first, then most recent first.
     pub fn branches(&self) -> IdeResult<Vec<Branch>> {
         let _scope = self.execution_scope();
-        refs::branches(self)
+        let repo = self.gix()?;
+        self.cached_branches(&repo)
     }
     /// Stash entries, newest (`stash@{0}`) first.
     pub fn stashes(&self) -> IdeResult<Vec<Stash>> {
@@ -2600,7 +2716,7 @@ impl Repo {
         let path = path.filter(|p| !p.as_os_str().is_empty()).map(std::sync::Arc::from);
         *self.git_executable.write().unwrap_or_else(|p| p.into_inner()) = path;
     }
-    fn execution_scope(&self) -> ExecutionScope {
+    pub(crate) fn execution_scope(&self) -> ExecutionScope {
         let git = self.git_executable.read().unwrap_or_else(|p| p.into_inner()).clone();
         ExecutionScope::enter_with(self.execution_allowed.load(std::sync::atomic::Ordering::Acquire), git)
     }

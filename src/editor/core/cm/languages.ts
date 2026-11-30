@@ -213,7 +213,7 @@ const OWN_MODES = [
   // CSS, GraphQL, SQL and HTML in tagged template literals (`styled.div`, `gql`, `sql`, `html`).
   ...(
     [
-      ["JavaScript", {}],
+      ["JavaScript", { jsx: true }],
       ["TypeScript", { typescript: true }],
       ["JSX", { jsx: true }],
       ["TSX", { jsx: true, typescript: true }],
@@ -224,6 +224,11 @@ const OWN_MODES = [
       load: () => import("./templateLanguages").then((m) => m.javascriptWithTemplates(config, templateLanguage)),
     }),
   ),
+  // JPQL / SQL in `@Query`, SpEL and property placeholders in Spring annotation strings.
+  LanguageDescription.of({
+    name: "Java",
+    load: () => import("./javaInjections").then((m) => m.javaWithInjections()),
+  }),
   // Only for template literals: `.graphql` files keep the backend's tree-sitter highlighting.
   LanguageDescription.of({
     name: "GraphQL",
@@ -241,6 +246,12 @@ const OWN_MODES = [
     extensions: ["erb", "rhtml"],
     load: () => import("./erb").then((m) => m.erb()),
   }),
+  LanguageDescription.of({
+    name: "FreeMarker",
+    alias: ["freemarker", "ftl"],
+    extensions: ["ftl", "ftlh", "ftlx"],
+    load: () => import("./freemarker").then((m) => m.freemarker()),
+  }),
   LanguageDescription.of({ name: "JSP", load: () => import("./jsp").then((m) => m.jsp()) }),
   LanguageDescription.of({
     name: "Django Template",
@@ -248,16 +259,37 @@ const OWN_MODES = [
     extensions: ["djhtml"],
     load: () => import("./django").then((m) => m.django()),
   }),
+  // No extensions: a `.j2` file typed as another language (Override File Type) drops the mode.
+  LanguageDescription.of({ name: "Jinja", load: () => import("./jinja").then((m) => m.jinja()) }),
+  LanguageDescription.of({ name: "Jinja HTML", load: () => import("./jinja").then((m) => m.jinjaHtml()) }),
+  LanguageDescription.of({
+    name: "Go Template",
+    alias: ["gotmpl", "tmpl"],
+    extensions: ["gotmpl", "tmpl"],
+    load: () => import("./helm").then((m) => m.goTemplate()),
+  }),
   LanguageDescription.of({
     name: "Helm Template",
-    alias: ["helm-template", "gotmpl"],
-    extensions: ["gotmpl"],
+    alias: ["helm-template"],
     load: () => import("./helm").then((m) => m.helmTemplate()),
   }),
   LanguageDescription.of({
     name: "Astro",
     extensions: ["astro"],
     load: () => import("./astro").then((m) => m.astro()),
+  }),
+  // Overrides the language-data HTML mode so versioned `<script>` types highlight as JavaScript.
+  LanguageDescription.of({
+    name: "HTML",
+    alias: ["xhtml"],
+    extensions: ["html", "htm", "handlebars", "hbs"],
+    load: async () => {
+      const [{ html }, { VERSIONED_SCRIPT_TYPES }] = await Promise.all([
+        import("@codemirror/lang-html"),
+        import("./htmlScripts"),
+      ]);
+      return html({ nestedLanguages: VERSIONED_SCRIPT_TYPES });
+    },
   }),
   // Overrides the language-data Vue mode so `<style lang="scss">` highlights.
   LanguageDescription.of({
@@ -485,15 +517,23 @@ const CSS_TAGS: Parameters<typeof styleTags>[0] = {
   "ClassName IdName PseudoClassName ColorLiteral CallTag": t.tagName,
 };
 
-// @lezer/java tags annotations as plain identifiers, and `this` as `self` (Python's `self` colour);
-// IntelliJ colours `this` as a keyword.
+// @lezer/java tags annotations as plain identifiers, `this` as `self` (Python's `self` colour) and
+// primitive types as built-in types; IntelliJ colours `this` and `int`, `boolean`… as keywords.
 export const JAVA_TAGS: Parameters<typeof styleTags>[0] = {
   "MarkerAnnotation/Identifier Annotation/Identifier MarkerAnnotation Annotation": t.annotation,
-  this: t.keyword,
+  "this PrimitiveType": t.keyword,
+  // IntelliJ has no Java label colour: `outer:` stays plain text, like `break outer`.
+  Label: t.variableName,
 };
 
-// @lezer/go leaves `default` uncoloured, unlike `case` and `switch`.
-const GO_TAGS: Parameters<typeof styleTags>[0] = { default: t.controlKeyword };
+const GO_TAGS: Parameters<typeof styleTags>[0] = {
+  default: t.controlKeyword,
+  "PackageClause/DefName ImportSpec/DefName QualifiedType/VariableName": t.namespace,
+  "MethodDecl/FieldName MethodElem/FieldName": t.function(t.definition(t.variableName)),
+  "CallExpr/SelectorExpr/FieldName": t.function(t.propertyName),
+  "ConstSpec/DefName": t.constant(t.variableName),
+  "make new": t.standard(t.function(t.variableName)),
+};
 
 /** Highlighting the stock grammars lack or colour unlike IntelliJ. */
 const EXTRA_TAGS: Record<string, Parameters<typeof styleTags>[0]> = {
@@ -691,6 +731,7 @@ const KEYWORD_OPEN =
 const NO_INDENT_LANGS = new Set([
   "plaintext",
   "markdown",
+  "mdx",
   "asciidoc",
   "restructuredtext",
   "log",

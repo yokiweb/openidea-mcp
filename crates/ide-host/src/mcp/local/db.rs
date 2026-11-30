@@ -65,10 +65,22 @@ pub async fn execute_query(
     check(&statements)?;
     let max_rows = max_rows.unwrap_or(200).clamp(1, 1000);
     // 上游 execute 新增 schema 上下文；MCP 没有 console 的活动 schema，传 None 表示不切换。
-    let outcomes =
-        crate::ops::db::db_execute(host, window, RequestId::next(), source.id.clone(), statements, 0, max_rows, None)
-            .await
-            .map_err(err)?;
+    let outcomes = crate::ops::db::db_execute(
+        host,
+        window,
+        RequestId::next(),
+        source.id.clone(),
+        statements,
+        0,
+        max_rows,
+        None,
+        // 以下三个是 Tauri command 的默认值，Rust 直接调用需显式补齐。
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(err)?;
     let mut results = Vec::new();
     for outcome in outcomes {
         if let Some(error) = outcome.error {
@@ -159,9 +171,9 @@ pub fn execute_query_tool() -> Tool {
     Tool::new(
         "execute_query",
         "Run SQL against one of the project's data sources and return the columns and rows. Several statements \
-are allowed (separated by `;`) and run in order; the call stops at the first error. Read-only statements \
-(SELECT / EXPLAIN / SHOW / DESCRIBE / WITH / PRAGMA) are always allowed; anything else needs \"Allow write \
-statements\" turned on in Settings › Tools › MCP Server. Rows are capped by `maxRows`.",
+are allowed (separated by `;`) and run in order; the call stops at the first error. Only read-only statements \
+(SELECT / EXPLAIN / SHOW / DESCRIBE / WITH / PRAGMA) are allowed; write statements are rejected. \
+Rows are capped by `maxRows`.",
         |call| async move {
             let host = call.host();
             let datasource = call.str("datasource")?;

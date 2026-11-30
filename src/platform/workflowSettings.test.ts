@@ -3,6 +3,13 @@ import { splitCommandLine } from "./commandLine";
 import { DEFAULT_WORKFLOW, validateWorkflow } from "./workflowSettings";
 
 describe("validateWorkflow", () => {
+  it("keeps Git enabled unless switched off", () => {
+    const enabled = (value: unknown) => validateWorkflow({ vcs: { git: { enabled: value } } }).vcs.git.enabled;
+    expect(enabled(undefined)).toBe(true);
+    expect(enabled(false)).toBe(false);
+    expect(enabled("off")).toBe(true);
+  });
+
   it("recurses into submodules when cloning unless switched off", () => {
     const recurse = (cloneSubmodules: unknown) =>
       validateWorkflow({ vcs: { git: { cloneSubmodules } } }).vcs.git.cloneSubmodules;
@@ -82,6 +89,17 @@ describe("validateWorkflow", () => {
     expect(inclusion("false")).toBe(true);
   });
 
+  it("keeps Ruff safe fixes on commit opt-in and separate from reformatting", () => {
+    expect(DEFAULT_WORKFLOW.vcs.commit.fixOnCommit).toBe(false);
+    expect(validateWorkflow({ vcs: { commit: { reformat: true } } }).vcs.commit.fixOnCommit).toBe(false);
+    expect(validateWorkflow({ vcs: { commit: { fixOnCommit: true } } }).vcs.commit).toMatchObject({
+      fixOnCommit: true,
+      reformat: false,
+      optimizeImports: false,
+    });
+    expect(validateWorkflow({ vcs: { commit: { fixOnCommit: "true" } } }).vcs.commit.fixOnCommit).toBe(false);
+  });
+
   it("keeps the double-click choice unset until it is made", () => {
     expect(DEFAULT_WORKFLOW.vcs.commit.doubleClickOpensDiff).toBeNull();
     expect(validateWorkflow(undefined).vcs.commit.doubleClickOpensDiff).toBeNull();
@@ -101,6 +119,15 @@ describe("validateWorkflow", () => {
     expect(validateWorkflow({ build: { openToolWindow: "sometimes", focusToolWindow: 1 } }).build).toEqual(
       DEFAULT_WORKFLOW.build,
     );
+  });
+
+  it("defaults debugger hotSwapAfterCompile to ask and validates enum options", () => {
+    expect(DEFAULT_WORKFLOW.debugger.hotSwapAfterCompile).toBe("ask");
+    expect(validateWorkflow({ debugger: { hotSwapAfterCompile: "always" } }).debugger.hotSwapAfterCompile).toBe(
+      "always",
+    );
+    expect(validateWorkflow({ debugger: { hotSwapAfterCompile: "never" } }).debugger.hotSwapAfterCompile).toBe("never");
+    expect(validateWorkflow({ debugger: { hotSwapAfterCompile: "invalid" } }).debugger.hotSwapAfterCompile).toBe("ask");
   });
 
   it("falls back to defaults for missing or malformed values", () => {
