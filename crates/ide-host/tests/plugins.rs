@@ -4890,7 +4890,7 @@ fn services_views_need_api_1_3_and_code() {
         ),
         (
             Box::new(|t: &str| t.replace("location = \"right\"", "location = \"middle\"")),
-            "left, right, bottom or services",
+            "left, right, bottom, services or settings",
         ),
         (
             Box::new(|t: &str| {

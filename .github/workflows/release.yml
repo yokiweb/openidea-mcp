@@ -36,8 +36,10 @@ jobs:
       - name: Tag matches app version
         run: |
           app="v$(jq -r .version src-tauri/tauri.conf.json)"
-          if [ "$app" != "$TAG" ]; then
-            echo "::error::tag $TAG does not match tauri.conf.json version $app"
+          # Fork releases carry an "-mcp" suffix; accept only that exact suffix,
+          # so a mistagged version still fails the check.
+          if [ "$TAG" != "$app" ] && [ "$TAG" != "$app-mcp" ]; then
+            echo "::error::tag $TAG does not match tauri.conf.json version $app (or $app-mcp)"
             exit 1
           fi
       # A shipped plugin API is frozen: its WIT must be the snapshot api_frozen.rs checks later
