@@ -127,7 +127,11 @@ jobs:
         with:
           releaseId: ${{ inputs.release_id }}
           tagName: ${{ env.TAG }}
-          args: --target ${{ matrix.target }}
+          # tauri.conf.json ships an updater public key with createUpdaterArtifacts,
+          # so a build without TAURI_SIGNING_PRIVATE_KEY fails at the signing step
+          # after every bundle is written. This overlay turns the artifacts off for
+          # unsigned (fork) builds; `updater-manifest` then skips latest.json.
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.fork.conf.json
           uploadUpdaterJson: false
       # tauri-action notarizes the .app but not the DMG around it; notarize and
       # staple the DMG too, then replace the uploaded asset.
