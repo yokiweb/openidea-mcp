@@ -10,6 +10,7 @@ import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { executeAction, registerActions, type Action } from "@/platform/actions";
 import { commands, isTauri } from "@/platform/ipc";
+import { shortcutLabel } from "@/platform/keymap";
 import type { RunConfig, RunInfo } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { projectLocation, useRemote } from "@/platform/remote";
@@ -391,6 +392,22 @@ function executionDetail(s: ServiceSession | undefined): string | undefined {
 }
 
 /**
+ * Labels of one type's configurations: a name used in several modules carries its module directory.
+ */
+function configLabels(entries: readonly RunConfig[]): Map<string, string> {
+  const count = new Map<string, number>();
+  for (const c of entries) count.set(c.name, (count.get(c.name) ?? 0) + 1);
+  const labels = new Map<string, string>();
+  for (const c of entries) {
+    const relativeCwd =
+      c.cwd && !c.cwd.startsWith("/") && !c.cwd.startsWith("\\") && !/^[A-Za-z]:/.test(c.cwd) ? c.cwd : null;
+    const module = c.module ?? relativeCwd;
+    labels.set(c.id, (count.get(c.name) ?? 0) > 1 && module ? `${c.name} (${module})` : c.name);
+  }
+  return labels;
+}
+
+/**
  * Groups by configuration type, then by the configurations' folders (first, as in
  * Run/Debug Configurations): only the types added in this window list their
  * configurations, and a configuration removed from the window stays out even
@@ -419,13 +436,15 @@ export function runServiceItems(
     const hiddenIds = new Set(hidden[kind] ?? []);
     const visible = entries.filter((c) => !hiddenIds.has(c.id));
     const ordered = orderServices(visible, order[kind]);
+    const labels = configLabels(visible);
     const item = (c: RunConfig): ServiceTreeItem => {
       const s = latest.get(c.id);
       const live = !!s && liveServiceSession(s);
       const ext = externalByConfig.get(c.id);
       return {
         key: CONFIG_PREFIX + c.id,
-        label: c.name,
+        // 本地 F5：external（MCP 启动、无前端 session 的 run）也算 running，并展示 PID。
+        label: labels.get(c.id) ?? c.name,
         icon: serviceDebugger(s) ? "debug" : live || !!ext ? "run" : configIcon(c),
         detail: ext ? tx`MCP · PID ${ext.pid ?? "?"}` : executionDetail(s),
         dim: !ext && !live,
@@ -682,6 +701,7 @@ function itemActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "run-all",
         title: "Run All",
         icon: "run",
+        shortcut: shortcutLabel("run.run"),
         disabled: !entries.some((c) => !running.some((s) => s.config.id === c.id)),
         run: () => startAll(kind, false, folder),
       },
@@ -689,6 +709,7 @@ function itemActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "restart-all",
         title: "Restart All",
         icon: "rerun",
+        shortcut: shortcutLabel("run.rerun"),
         disabled: !entries.length,
         run: () => startAll(kind, true, folder),
       },
@@ -696,6 +717,7 @@ function itemActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "stop-all",
         title: "Stop All",
         icon: "stop",
+        shortcut: shortcutLabel("run.stop"),
         disabled: !running.length,
         run: () => stopServiceSessions(running),
       },
@@ -706,6 +728,7 @@ function itemActions(item: ServiceTreeItem): ServiceItemAction[] {
     id: "stop",
     title: "Stop",
     icon: "stop",
+    shortcut: shortcutLabel("run.stop"),
     // 本地 F5：MCP 启动的 external run 也要能停，所以一并计入可用状态。
     tone: running.length || external.length ? "danger" : "default",
     disabled: !running.length && !external.length,
@@ -722,10 +745,18 @@ function itemActions(item: ServiceTreeItem): ServiceItemAction[] {
       id: "run",
       title: live ? "Rerun" : "Run",
       icon: live ? "rerun" : "run",
+      shortcut: shortcutLabel(live ? "run.rerun" : "run.run"),
       disabled: debugging ? !debugging.rerun : isDebugOnly(r.config),
       run: () => run(r),
     },
-    { id: "debug", title: "Debug", icon: "debug", disabled: !!debugging && !debugging.rerun, run: () => debug(r) },
+    {
+      id: "debug",
+      title: "Debug",
+      icon: "debug",
+      shortcut: shortcutLabel("run.debug"),
+      disabled: !!debugging && !debugging.rerun,
+      run: () => debug(r),
+    },
     ...browserActions(r.sessions),
     stop,
     ...(isUpdatable(r.config)
@@ -801,6 +832,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
           id: "stop-all",
           title: "Stop All",
           icon: "stop",
+          shortcut: shortcutLabel("run.stop"),
           tone: "danger",
           run: () => void stopServiceSessions(running),
         },
@@ -811,6 +843,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "run-all",
         title: "Run All",
         icon: "run",
+        shortcut: shortcutLabel("run.run"),
         disabled: !entries.length,
         run: () => void startAll(kind, false, folder),
       },
@@ -825,6 +858,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "run",
         title: "Rerun",
         icon: "rerun",
+        shortcut: shortcutLabel("run.rerun"),
         disabled: debugging ? !debugging.rerun : isDebugOnly(r.config),
         run: () => run(r),
       },
@@ -832,6 +866,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
         id: "stop",
         title: "Stop",
         icon: "stop",
+        shortcut: shortcutLabel("run.stop"),
         tone: "danger",
         run: () => void stopServiceSessions(running),
       },
@@ -842,6 +877,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
       id: "run",
       title: "Run",
       icon: "run",
+      shortcut: shortcutLabel("run.run"),
       disabled: isDebugOnly(r.config),
       run: () => run(r),
     },
@@ -849,6 +885,7 @@ function rowActions(item: ServiceTreeItem): ServiceItemAction[] {
       id: "debug",
       title: "Debug",
       icon: "debug",
+      shortcut: shortcutLabel("run.debug"),
       run: () => debug(r),
     },
   ];
@@ -873,6 +910,7 @@ function menu(item: ServiceTreeItem): MenuItem[] {
     id: a.id,
     label: a.title,
     icon: a.icon,
+    shortcut: a.shortcut,
     disabled: a.disabled,
     run: a.run,
   }));

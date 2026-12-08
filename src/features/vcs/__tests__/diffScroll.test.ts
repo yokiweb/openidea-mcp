@@ -114,6 +114,7 @@ describe("synchronized navigation scrolling", () => {
         dom,
         scrollDOM,
         state: { doc: text },
+        defaultLineHeight: LINE,
         get documentTop() {
           return -scrollDOM.scrollTop;
         },
@@ -131,19 +132,14 @@ describe("synchronized navigation scrolling", () => {
     return { a, b, controller, scroll };
   }
 
-  it.each([
-    ["a", "smooth"],
-    ["b", "smooth"],
-    ["a", "instant"],
-    ["b", "instant"],
-  ] as const)("keeps %s as the source during a %s jump", (side, behavior) => {
+  it.each(["a", "b"] as const)("keeps %s as the source during a jump", (side) => {
     vi.useFakeTimers();
     const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     const p = panes();
     try {
       const leader = p[side];
       const follower = p[side === "a" ? "b" : "a"];
-      p.controller.scrollTo(side, { top: 2000, behavior });
+      p.controller.lead(side, () => () => {});
       p.scroll(leader, 1000);
       expect(follower.scrollDOM.scrollTop).toBe(1000);
       p.scroll(follower, 200);
@@ -161,14 +157,36 @@ describe("synchronized navigation scrolling", () => {
     }
   });
 
+  it.each(["a", "b"] as const)("brings the other pane along in the same frame of a jump from %s", (side) => {
+    // Issue #7433: both panes arrive together.
+    const p = panes();
+    try {
+      const leader = p[side];
+      const follower = p[side === "a" ? "b" : "a"];
+      p.controller.lead(side, (step) => {
+        for (const top of [800, 2400, 3000]) {
+          leader.scrollDOM.scrollTop = top;
+          step();
+          expect(follower.scrollDOM.scrollTop, `at ${top}`).toBe(top);
+        }
+        return () => {};
+      });
+      expect(leader.scrollDOM.scrollTo).not.toHaveBeenCalled();
+    } finally {
+      p.controller.destroy();
+    }
+  });
+
   it.each(["wheel", "pointerdown"])("lets %s interrupt an animated jump", (event) => {
     vi.useFakeTimers();
     const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     const p = panes();
     try {
-      p.controller.scrollTo("a", { top: 2000, behavior: "smooth" });
+      const stop = vi.fn();
+      p.controller.lead("a", () => stop);
       p.scroll(p.a, 1000);
       p.b.scrollDOM.dispatchEvent(new Event(event));
+      expect(stop).toHaveBeenCalled();
       expect(p.a.scrollDOM.scrollTo).toHaveBeenLastCalledWith({ top: 1000, behavior: "instant" });
       p.scroll(p.b, 400);
       expect(p.a.scrollDOM.scrollTop).toBe(400);
@@ -619,7 +637,7 @@ describe("padded pane scrolling (aligned diff)", () => {
     vi.useFakeTimers();
     const p = panes();
     try {
-      p.controller.scrollTo("b", { top: 2000, behavior: "smooth" });
+      p.controller.lead("b", () => () => {});
       p.scroll(p.b, 300);
       expect(p.a.scrollDOM.scrollTop).toBe(300);
       // The follower's echo must not pull the source back.

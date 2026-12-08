@@ -1,14 +1,16 @@
-//! 本地补充的 MCP 工具：服务生命周期与数据库查询。
+//! 本地补充的 MCP 工具：服务生命周期。
 //!
 //! 上游 #2149 的 run 工具只有「列配置 / 执行配置 / 构建」，缺三件事：
-//! 运行中 run 的枚举、主动停止、跨调用 tail 日志；数据库则完全没有。
-//! 这六个工具从自研 `ide-mcp` crate 迁来（2026-11-10 合并上游），
-//! 挂在同一个 `ToolRegistry` 上，与上游 21 个工具并存。
+//! 运行中 run 的枚举、主动停止、跨调用 tail 日志。
+//! 这四个工具从自研 `ide-mcp` crate 迁来（2026-11-10 合并上游），
+//! 挂在同一个 `ToolRegistry` 上，与上游工具并存。
 //!
 //! 与自研版的差异：不再需要 `RunRecord`（同进程，`host.processes` 已是全量）。
-//! `execute_query` 恒为只读白名单（上游对齐，无写权限开关）。
-
-mod db;
+//!
+//! 数据库工具已于 2026-12-08（v0.1.59-nightly）删除：上游 `mcp/database.rs` 自带了
+//! `list_database_connections` / `list_database_schemas` / `list_schema_objects` /
+//! `get_database_object_description` / `execute_sql_query`，只读保障更强（驱动级只读会话 +
+//! 用户确认 + 多驱动差异处理 + 错误脱敏），本地 F3 的 `list_datasources` / `execute_query` 随之 drop。
 
 use super::tool::{Output, Param, ParamType, Tool};
 use crate::Host;
@@ -18,14 +20,7 @@ use ide_run::{OutputChunk, RunConfig, RunInfo};
 use serde_json::json;
 
 pub fn tools() -> Vec<Tool> {
-    vec![
-        list_services_tool(),
-        start_service_tool(),
-        stop_service_tool(),
-        get_service_logs_tool(),
-        db::list_datasources_tool(),
-        db::execute_query_tool(),
-    ]
+    vec![list_services_tool(), start_service_tool(), stop_service_tool(), get_service_logs_tool()]
 }
 
 fn err(e: ide_core::IdeError) -> String {

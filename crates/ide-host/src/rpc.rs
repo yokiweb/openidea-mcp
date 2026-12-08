@@ -377,8 +377,10 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::WorkspaceEditApplied { .. }
         | IdeEvent::DocLanguage { .. }
         | IdeEvent::DocEncoding { .. }
+        | IdeEvent::DocReadOnly { .. }
         | IdeEvent::Diagnostics { .. }
         | IdeEvent::Task { .. }
+        | IdeEvent::CloneFinished { .. }
         | IdeEvent::IndexState { .. }
         | IdeEvent::VcsChanged { .. }
         | IdeEvent::LanguageServer { .. }
@@ -396,6 +398,8 @@ pub fn client_accepts(event: &IdeEvent, trusted: bool) -> bool {
         | IdeEvent::ProjectRootsChanged { .. }
         | IdeEvent::Askpass { .. }
         | IdeEvent::AskpassDone { .. }
+        | IdeEvent::FileApiConfirm { .. }
+        | IdeEvent::FileApiConfirmDone { .. }
         | IdeEvent::NotebookKernel { .. } => true,
     }
 }

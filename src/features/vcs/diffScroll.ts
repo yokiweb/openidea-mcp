@@ -221,8 +221,11 @@ export interface DiffPanes {
   attach(mv: MergeView): void;
   /** Turns synchronized scrolling on (bringing the other pane along) or off. */
   setSync(on: boolean): void;
-  /** Scrolls one pane, the other following. */
-  scrollTo(side: Side, options: ScrollToOptions): void;
+  /**
+   * Makes `side` the source of a navigation scroll: `scroll` moves it, calling `step` after each
+   * move so the other pane follows in the same frame, and returns a function that stops it.
+   */
+  lead(side: Side, scroll: (step: () => void) => () => void): void;
   destroy(): void;
 }
 
@@ -238,6 +241,8 @@ export class PaddedPanes implements DiffPanes {
   private mv: MergeView | null = null;
   private sync: boolean;
   private scrolling: Side | null = null;
+  /** Stops a Next / Previous Difference scroll still under way. */
+  private stopJump = () => {};
   private scrollTimer: ReturnType<typeof setTimeout> | undefined;
   private wheelLeader: Side | null = null;
   private wheelTimer: ReturnType<typeof setTimeout> | undefined;
@@ -293,12 +298,14 @@ export class PaddedPanes implements DiffPanes {
     this.resync();
   }
 
-  scrollTo(side: Side, options: ScrollToOptions) {
+  lead(side: Side, scroll: (step: () => void) => () => void) {
     this.interruptScroll();
     this.clearWheel();
     this.scrolling = this.sync ? side : null;
     this.releaseScroll();
-    this.view(side).scrollDOM.scrollTo(options);
+    this.stopJump = scroll(() => {
+      if (this.sync) this.follow(side);
+    });
   }
 
   /**
@@ -312,6 +319,7 @@ export class PaddedPanes implements DiffPanes {
   }
 
   destroy() {
+    this.stopJump();
     clearTimeout(this.scrollTimer);
     clearTimeout(this.wheelTimer);
     for (const f of this.cleanup) f();
@@ -373,6 +381,8 @@ export class PaddedPanes implements DiffPanes {
   }
 
   private interruptScroll() {
+    this.stopJump();
+    this.stopJump = () => {};
     const side = this.scrolling;
     this.scrolling = null;
     clearTimeout(this.scrollTimer);
@@ -403,6 +413,8 @@ export class UnalignedPanes implements DiffPanes {
   private readonly passed: Record<Side, { top: number; dir: number } | null> = { a: null, b: null };
   private sync: boolean;
   private scrolling: Side | null = null;
+  /** Stops a Next / Previous Difference scroll still under way. */
+  private stopJump = () => {};
   private scrollTimer: ReturnType<typeof setTimeout> | undefined;
   private wheelLeader: Side | null = null;
   private wheelTimer: ReturnType<typeof setTimeout> | undefined;
@@ -577,12 +589,14 @@ export class UnalignedPanes implements DiffPanes {
     this.resync();
   }
 
-  scrollTo(side: Side, options: ScrollToOptions) {
+  lead(side: Side, scroll: (step: () => void) => () => void) {
     this.interruptScroll();
     this.clearWheel();
     this.scrolling = this.sync ? side : null;
     this.releaseScroll();
-    this.view(side).scrollDOM.scrollTo(options);
+    this.stopJump = scroll(() => {
+      if (this.sync) this.follow(side);
+    });
   }
 
   private leadWheel(side: Side) {
@@ -602,6 +616,8 @@ export class UnalignedPanes implements DiffPanes {
   }
 
   private interruptScroll() {
+    this.stopJump();
+    this.stopJump = () => {};
     const side = this.scrolling;
     this.scrolling = null;
     clearTimeout(this.scrollTimer);
@@ -612,6 +628,7 @@ export class UnalignedPanes implements DiffPanes {
   }
 
   destroy() {
+    this.stopJump();
     clearTimeout(this.scrollTimer);
     clearTimeout(this.wheelTimer);
     if (this.frame >= 0) cancelAnimationFrame(this.frame);

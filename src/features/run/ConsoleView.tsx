@@ -19,15 +19,23 @@ import { useConsoleFont } from "@/platform/consoleFont";
 import { Icon, showContextMenu } from "@/ui";
 import { spanStyle, type Span, type SpanStyle } from "@/ui/ansi";
 import { logLineColor } from "@/ui/logColors";
-import { compileConsoleRules, matchConsoleRules, styleSpans, type ConsoleRuleMatch } from "@/ui/consoleRules";
-import { useConsoleRules, useOccurrenceNavigator } from "@/workbench/contributions";
+import {
+  compileConsoleLinks,
+  compileConsoleRules,
+  matchConsoleLinks,
+  matchConsoleRules,
+  styleSpans,
+  type ConsoleRuleMatch,
+  type PluginConsoleLinkMatch,
+} from "@/ui/consoleRules";
+import { useConsoleLinks, useConsoleRules, useOccurrenceNavigator } from "@/workbench/contributions";
 import type { ConsoleLine, ConsoleModel } from "./console";
 import { findOutputLinks, type OutputLink } from "./links";
 import { parseMybatisLog } from "./mybatis";
 import { MybatisIndex, type MybatisMark } from "./mybatisIndex";
 import { openMybatisSql } from "./mybatisTarget";
 import { debugConsoleUrl, openTarget, openUrl } from "./navigate";
-import { segmentLine, type SegmentMark } from "./segments";
+import { mergeSegmentLinks, segmentLine, type SegmentLink, type SegmentMark } from "./segments";
 import styles from "./Run.module.css";
 import { useConsoleSelection } from "./useConsoleSelection";
 import { useConsoleCaret } from "./useConsoleCaret";
@@ -89,6 +97,7 @@ const Line = memo(
     line,
     marks,
     rules,
+    pluginLinks,
     cwd,
     mark,
     onMybatis,
@@ -99,6 +108,7 @@ const Line = memo(
     line: ConsoleLine;
     marks?: readonly SegmentMark[];
     rules?: ConsoleRuleMatch;
+    pluginLinks: readonly PluginConsoleLinkMatch[];
     length: number;
     cwd: string;
     mark?: MybatisMark;
@@ -114,13 +124,21 @@ const Line = memo(
     // 两层着色：本地 MyBatis SQL token 着色在前，上游 consoleRules 规则着色在后。
     const base = spansOf(line, mark);
     const spans = rules ? styleSpans(base, rules) : base;
-    const links = line.kind === "system" ? [] : withMybatisLink(findOutputLinks(line.text), mark, line.text.length);
+    // 链接三层来源：内置（路径/URL）→ 本地 MyBatis Parameters → 上游插件链接。
+    const builtin = line.kind === "system" ? [] : withMybatisLink(findOutputLinks(line.text), mark, line.text.length);
+    const links = line.kind === "system" ? [] : mergeSegmentLinks(builtin, pluginLinks);
     const segments = segmentLine(spans, links, marks);
-    const activate = (e: MouseEvent, link: OutputLink) => {
+    const activate = (e: MouseEvent, link: SegmentLink) => {
       e.preventDefault();
       if (window.getSelection()?.toString()) return;
       if (link.kind === "mybatis") onMybatis(link.entryId, e);
-      else if (link.kind !== "url") void openTarget(link.target, cwd, true, module, container);
+      else if (link.kind === "plugin") {
+        const text = line.text.slice(link.start, link.end);
+        void executeAction(
+          `plugin.${link.pluginId}.${link.command}`,
+          JSON.stringify({ text, line: line.text, argument: link.argument ?? null }),
+        );
+      } else if (link.kind !== "url") void openTarget(link.target, cwd, true, module, container);
       else if (!debugConsoleUrl(e, link.url)) void openUrl(link.url);
     };
     // A blank line is an empty row: its height comes from CSS, never from a character in the text.
@@ -128,20 +146,22 @@ const Line = memo(
     return (
       <>
         {segments.map((seg, i) => {
+          const base = seg.link?.kind === "plugin" && seg.link.style ? { ...seg.style, ...seg.link.style } : seg.style;
           // A match keeps the span's colours but takes the search background (as IDEA does).
           const style = seg.mark
             ? {
-                ...spanStyle(seg.style),
+                ...spanStyle(base),
                 backgroundColor: seg.current ? CURRENT_MARK_COLOR : MARK_COLOR,
                 color: "var(--fg-search-match)",
               }
-            : spanStyle(seg.style);
+            : spanStyle(base);
           const marked = seg.mark ? { "data-find-match": "", "data-find-current": seg.current ? "" : undefined } : {};
           return seg.link ? (
             <a
               // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
               key={i}
               href={seg.link.kind === "url" ? seg.link.url : undefined}
+              title={seg.link.kind === "plugin" ? (seg.link.tooltip ?? undefined) : undefined}
               className={clsx(styles.link, seg.link.start === currentLink && styles.currentLink)}
               style={style}
               onClick={(e) => activate(e, seg.link!)}
@@ -176,6 +196,7 @@ const Line = memo(
     a.mark === b.mark &&
     a.onMybatis === b.onMybatis &&
     a.rules === b.rules &&
+    a.pluginLinks === b.pluginLinks &&
     a.currentLink === b.currentLink,
 );
 
@@ -379,6 +400,7 @@ export function ConsoleView({
   }, []);
   const logColors = useWorkflowSettings((s) => s.console.logColors);
   const consoleRules = compileConsoleRules(useConsoleRules((s) => s.providers));
+  const consoleLinks = compileConsoleLinks(useConsoleLinks((s) => s.providers));
   // The Run console uses Tools › Terminal › Font (which can follow Editor › Font),
   // so the font and fallback configured there apply to process output too.
   const consoleFont = useConsoleFont();
@@ -436,7 +458,7 @@ export function ConsoleView({
     count,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowHeight,
-    overscan: 30,
+    overscan: 10,
     getItemKey: (i) => {
       const r = rows[i];
       if (!r) return "input";
@@ -452,11 +474,15 @@ export function ConsoleView({
   useLayoutEffect(() => {
     if (!follow || count === 0) return;
     programmatic.current = true;
-    virtualizer.scrollToIndex(count - 1, { align: "end" });
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (softWrap) {
+      virtualizer.scrollToIndex(count - 1, { align: "end" });
+      if (el) el.scrollTop = el.scrollHeight;
+    } else if (el) {
+      el.scrollTop = virtualizer.getTotalSize();
+    }
     requestAnimationFrame(() => (programmatic.current = false));
-  }, [version, count, follow, virtualizer]);
+  }, [version, count, follow, softWrap, virtualizer]);
 
   const onScroll = () => {
     const el = scrollRef.current;
@@ -940,6 +966,7 @@ export function ConsoleView({
             // A plugin's whole-line rule replaces the level colour. The level colour is the
             // inherited fallback; spans with their own ANSI colour win (rule styles replace those).
             const ruled = matchConsoleRules(line.text, line.kind, consoleRules);
+            const pluginLinks = matchConsoleLinks(line.text, line.kind, consoleLinks);
             const color = ruled?.line ? ruled.line.fg : logLineColor(line.text, line.kind, logColors);
             return (
               <div
@@ -954,6 +981,7 @@ export function ConsoleView({
                   line={line}
                   marks={marksByLine.get(row.index)}
                   rules={ruled}
+                  pluginLinks={pluginLinks}
                   length={line.text.length}
                   cwd={cwd}
                   mark={statements.mark(line.id)}
