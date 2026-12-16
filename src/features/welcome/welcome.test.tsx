@@ -17,6 +17,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => {
       recentProjects: async () => recent,
       appInfo: async () => ({ version: "1.2.3" }),
       removeRecentProject: (path: string) => removeRecentProject(path),
+      windowOpenProject: async () => ({ status: "ok", data: { kind: "current" } }),
       settingsSet: (...a: unknown[]) => settingsSet(...a),
     },
   };
@@ -101,6 +102,24 @@ describe("Welcome › Projects", () => {
     expect(within(rows[0]!).getByText("dev")).toBeTruthy();
     expect(within(rows[2]!).getByText("/tmp/py-demo")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Open" })).toBeTruthy();
+  });
+
+  it("creates or opens a workspace from More Actions", async () => {
+    const create = vi.fn();
+    const dispose = registerActions([
+      { id: "workspace.create", title: "New Workspace…", run: create },
+      { id: "workspace.open", title: "Open Workspace…", run: () => {} },
+    ]);
+    try {
+      await renderWelcome();
+      fireEvent.click(screen.getByRole("button", { name: "More Actions" }));
+      expect(screen.getByRole("menuitem", { name: "Open Workspace…" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "New Workspace…" }));
+      await act(async () => {});
+      expect(create).toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
   });
 
   it("shows a project whose folder is gone as unavailable", async () => {

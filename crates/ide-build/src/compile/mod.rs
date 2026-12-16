@@ -188,9 +188,11 @@ fn has(dir: &Path, names: &[&str]) -> bool {
     names.iter().any(|n| dir.join(n).is_file())
 }
 
-fn detect_dir(dir: &Path, model: &BuildModel, root: &Path) -> Option<BuildSystem> {
+fn detect_dir(dir: &Path, model: &BuildModel, root: &Path, auto_discover_maven: bool) -> Option<BuildSystem> {
     let rel = rel_str(root, dir);
-    if model.maven.as_ref().is_some_and(|m| m.projects.iter().any(|p| p.dir == rel)) || has(dir, &["pom.xml"]) {
+    if model.maven.as_ref().is_some_and(|m| m.projects.iter().any(|p| p.dir == rel))
+        || (auto_discover_maven && has(dir, &["pom.xml"]))
+    {
         Some(BuildSystem::Maven)
     } else if model.gradle_for_module(root, dir).is_some()
         || has(dir, &["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"])
@@ -228,8 +230,14 @@ fn ancestors_within<'a>(root: &'a Path, file: &'a Path) -> impl Iterator<Item = 
     start.into_iter().flat_map(Path::ancestors).take_while(move |d| d.starts_with(root))
 }
 
+pub struct PlanSettings {
+    /// The active CMake profile.
+    pub cmake: Option<CMakeProfile>,
+    /// Whether a POM outside the loaded model can select Maven.
+    pub auto_discover_maven: bool,
+}
+
 /// The build of `root`, or of the module containing `file` (Build Module / Recompile).
-/// `cmake`: the CMake profiles of the settings (the first one is built), if any.
 /// `cache` enables the module-scoped Maven narrowing of `Build` project builds;
 /// `None` plans every build exactly as before.
 pub fn plan(
@@ -237,11 +245,13 @@ pub fn plan(
     model: &BuildModel,
     kind: BuildKind,
     file: Option<&Path>,
-    cmake: Option<&[CMakeProfile]>,
+    settings: Option<PlanSettings>,
     cache: Option<&Path>,
     cancel: &CancellationToken,
 ) -> IdeResult<BuildPlan> {
     let project_name = root.file_name().map_or_else(|| "project".to_owned(), |n| n.to_string_lossy().into_owned());
+    let auto_discover_maven = settings.as_ref().is_none_or(|s| s.auto_discover_maven);
+    let cmake = settings.and_then(|s| s.cmake);
     let module_dir = match file {
         Some(f) => {
             let maven_dirs = model.maven.iter().flat_map(|m| m.projects.iter().map(|p| normalize(&root.join(&p.dir))));
@@ -261,14 +271,14 @@ pub fn plan(
                 .max_by_key(|dir| dir.components().count())
                 .unwrap_or_else(|| root.to_path_buf());
             let dir = ancestors_within(&scope, f)
-                .find(|d| detect_dir(d, model, root).is_some())
+                .find(|d| detect_dir(d, model, root, auto_discover_maven).is_some())
                 .ok_or_else(|| IdeError::not_found(format!("{} is not in a module", f.display())))?;
             Some(dir.to_path_buf())
         }
         None => None,
     };
     let dir = module_dir.clone().unwrap_or_else(|| root.to_path_buf());
-    let direct_system = detect_dir(&dir, model, root);
+    let direct_system = detect_dir(&dir, model, root, auto_discover_maven);
     let has_gradle = !model.gradle.is_empty();
     let has_maven = model.maven.as_ref().is_some_and(|m| !m.projects.is_empty());
     let has_sbt = !model.sbt.is_empty();
@@ -318,7 +328,7 @@ pub fn plan(
                 go_steps(pkg, kind)?
             }
             BuildSystem::TypeScript => ts_steps(&dir, kind),
-            BuildSystem::CMake => cmake_steps(&dir, kind, cmake.and_then(<[_]>::first)),
+            BuildSystem::CMake => cmake_steps(&dir, kind, cmake.as_ref()),
             BuildSystem::Dotnet => dotnet_steps(&dir, kind, file)?,
             // Never detected from a folder: it comes from the Project Structure (`structure_plan`).
             BuildSystem::Javac => return Err(IdeError::invalid("no build tool to run")),
@@ -673,6 +683,27 @@ pub fn dotnet_publish_plan(file: &Path, options: &[String]) -> IdeResult<BuildPl
     dotnet_file_plan(file, "publish", false, options)
 }
 
+/// `dotnet ef <args>` on the migrations in `project`, run by `startup`. The startup project is built
+/// first: `dotnet ef` only says "Build failed", while `dotnet build` reports where.
+pub fn dotnet_ef_plan(project: &Path, startup: &Path, framework: &str, args: &[String]) -> IdeResult<BuildPlan> {
+    let framework: Vec<String> =
+        if framework.is_empty() { Vec::new() } else { vec!["--framework".into(), framework.into()] };
+    let mut plan = dotnet_file_plan(startup, "build", false, &framework)?;
+    // Validates the migrations project too.
+    let dir = dotnet_file_plan(project, "ef", false, &[])?.steps.remove(0).cwd;
+    let mut step = BuildStep::new("dotnet", &["ef"], &dir, Format::Msbuild);
+    step.args.extend_from_slice(args);
+    step.args.extend(["--project".into(), project.to_string_lossy().into_owned()]);
+    step.args.extend(["--startup-project".into(), startup.to_string_lossy().into_owned()]);
+    step.args.extend(framework);
+    step.args.push("--no-build".into());
+    let command = args.iter().take(2).map(String::as_str).collect::<Vec<_>>().join(" ");
+    let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    plan.title = format!("dotnet ef {command} {name}");
+    plan.steps.push(step);
+    Ok(plan)
+}
+
 fn dotnet_file_plan(file: &Path, verb: &str, solutions: bool, options: &[String]) -> IdeResult<BuildPlan> {
     let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let accepted = match ext.as_str() {
@@ -890,7 +921,11 @@ pub fn run(
     let mut last_error_line = String::new();
     for step in &plan.steps {
         let command = step.display();
-        on_event(BuildEvent::Step { command: command.clone(), cwd: step.cwd.clone().into() });
+        let step_command = match step.cwd.strip_prefix(root).ok().filter(|r| !r.as_os_str().is_empty()) {
+            Some(rel) => format!("{command}  (in {})", rel.to_string_lossy().replace('\\', "/")),
+            None => command.clone(),
+        };
+        on_event(BuildEvent::Step { command: step_command, cwd: step.cwd.clone().into() });
         on_event(BuildEvent::Progress { message: command.clone(), fraction: None });
         if let Some((action, _)) = &step.action {
             match action.run(cancel) {
@@ -1143,10 +1178,44 @@ fn maven_launch_projects<'a>(
     module: &Path,
     test: bool,
 ) -> Vec<&'a maven::MavenProject> {
+    maven_upstream_projects(root, m, module, test, false)
+}
+
+/// The upstream reactor modules whose classes a launch's classpath carries, using Maven
+/// runtime scope for production launches.
+/// Maven's runtime classpath leaves `provided` out — the container supplies those — while a
+/// `provided` reactor module is still built by `-am` for the app to compile against, so
+/// handing its `target/classes` to the launched JVM loads classes the app must not see.
+fn maven_classpath_projects<'a>(
+    root: &Path,
+    m: &'a maven::MavenModel,
+    module: &Path,
+    test: bool,
+) -> Vec<&'a maven::MavenProject> {
+    // Maven's test classpath, like javac's compile classpath, does include `provided`.
+    maven_upstream_projects(root, m, module, test, !test)
+}
+
+fn maven_upstream_projects<'a>(
+    root: &Path,
+    m: &'a maven::MavenModel,
+    module: &Path,
+    test: bool,
+    runtime_only: bool,
+) -> Vec<&'a maven::MavenProject> {
     let rel = rel_str(root, module);
     let Some(top) = maven_reactor(m, &rel) else { return Vec::new() };
     let reactor = reactor_projects(m, top);
     let Some(start) = reactor.iter().find(|p| p.dir == rel) else { return Vec::new() };
+    let dependency_key =
+        |dep: &'a maven::MavenDependency| (&dep.group_id, &dep.artifact_id, &dep.kind, &dep.classifier);
+    // A direct declaration wins over an occurrence through another reactor module.
+    let non_runtime: HashSet<_> = start
+        .dependencies
+        .iter()
+        .filter(|dep| runtime_only && dep.resolved() && matches!(dep.scope.as_str(), "provided" | "test"))
+        .map(dependency_key)
+        .collect();
     let mut pending = vec![*start];
     let mut seen = HashSet::new();
     let mut projects = Vec::new();
@@ -1156,7 +1225,11 @@ fn maven_launch_projects<'a>(
         }
         projects.push(p);
         for dep in &p.dependencies {
-            if !dep.resolved() || dep.scope == "system" || (dep.scope == "test" && (!test || p.pom != start.pom)) {
+            if !dep.resolved()
+                || dep.scope == "system"
+                || (dep.scope == "test" && (!test || p.pom != start.pom))
+                || (runtime_only && (dep.scope == "provided" || non_runtime.contains(&dependency_key(dep))))
+            {
                 continue;
             }
             if let Some(upstream) = reactor.iter().find(|u| {
@@ -1299,7 +1372,7 @@ pub fn build_for_launches(
         if plan.system == BuildSystem::Maven
             && let Some(m) = &model.maven
         {
-            maven_launch_output_dirs(root, m, module, test).into_iter().filter(|dir| dir.is_dir()).collect()
+            maven_classpath_output_dirs(root, m, module, test).into_iter().filter(|dir| dir.is_dir()).collect()
         } else {
             launch_class_dirs(plan.system, module, test)
         }
@@ -1312,7 +1385,17 @@ pub fn build_for_launches(
 
 /// Maven output directories for a launch, including directories that have yet to be created.
 pub fn maven_launch_output_dirs(root: &Path, model: &maven::MavenModel, module: &Path, test: bool) -> Vec<PathBuf> {
-    maven_launch_projects(root, model, module, test)
+    output_dirs_of(maven_launch_projects(root, model, module, test), root, module, test)
+}
+
+/// Maven output directories on the launch classpath, including directories yet to be created.
+/// Runtime classpaths exclude dependencies with `provided` or `test` scope.
+pub fn maven_classpath_output_dirs(root: &Path, model: &maven::MavenModel, module: &Path, test: bool) -> Vec<PathBuf> {
+    output_dirs_of(maven_classpath_projects(root, model, module, test), root, module, test)
+}
+
+fn output_dirs_of(projects: Vec<&maven::MavenProject>, root: &Path, module: &Path, test: bool) -> Vec<PathBuf> {
+    projects
         .into_iter()
         .flat_map(|p| {
             let dir = subdir(root, &p.dir);
@@ -1321,8 +1404,8 @@ pub fn maven_launch_output_dirs(root: &Path, model: &maven::MavenModel, module: 
         .collect()
 }
 
-/// The class directories of a Maven launch that must hold classes after its build: those of
-/// the launch projects with sources in a conventional JVM source root. One that is missing
+/// The launch classpath directories that must hold classes after a Maven build: those of
+/// the classpath projects with sources in a conventional JVM source root. One that is missing
 /// or holds no class was caught mid-rewrite, e.g. cleaned by a concurrent `mvn` (#5404).
 pub fn launch_required_class_dirs(root: &Path, model: &BuildModel, module: &Path, test: bool) -> Vec<PathBuf> {
     fn has_sources(dir: &Path, depth: u32) -> bool {
@@ -1343,7 +1426,7 @@ pub fn launch_required_class_dirs(root: &Path, model: &BuildModel, module: &Path
     };
     let Some(m) = &model.maven else { return Vec::new() };
     let mut dirs = Vec::new();
-    for p in maven_launch_projects(root, m, module, test) {
+    for p in maven_classpath_projects(root, m, module, test) {
         let dir = subdir(root, &p.dir);
         if test && dir == module && compiles(&dir, "test") {
             dirs.push(subdir(&dir, "target/test-classes"));
@@ -2015,7 +2098,7 @@ mod tests {
             &BuildModel::default(),
             BuildKind::Build,
             None,
-            Some(std::slice::from_ref(&profile)),
+            Some(PlanSettings { cmake: Some(profile), auto_discover_maven: true }),
             None,
             &CancellationToken::new(),
         )
@@ -2026,7 +2109,7 @@ mod tests {
             &BuildModel::default(),
             BuildKind::Build,
             None,
-            Some(&[CMakeProfile::default()]),
+            Some(PlanSettings { cmake: Some(CMakeProfile::default()), auto_discover_maven: true }),
             None,
             &CancellationToken::new(),
         )
@@ -2046,7 +2129,7 @@ mod tests {
             &BuildModel::default(),
             BuildKind::Build,
             None,
-            Some(std::slice::from_ref(&preset)),
+            Some(PlanSettings { cmake: Some(preset), auto_discover_maven: true }),
             None,
             &CancellationToken::new(),
         )
@@ -2133,6 +2216,33 @@ mod tests {
         assert_eq!(m.range, Some(Range::new(Pos::new(1, 4), Pos::new(1, 5))), "the identifier at the column");
         let d = diagnostics(&[m]);
         assert_eq!(d[&root.join("src/a.ts")][0].source.as_deref(), Some("build"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_step_event_includes_relative_working_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("workspace");
+        let sub = root.join("nested/subproj");
+        std::fs::create_dir_all(&sub).unwrap();
+        let plan = BuildPlan {
+            system: BuildSystem::CMake,
+            title: "subproj: CMake Configure".into(),
+            steps: vec![BuildStep::cmake("true", Vec::new(), sub.clone(), BTreeMap::new())],
+        };
+        let events = std::sync::Mutex::new(Vec::new());
+        let res = run(&root, &plan, &CancellationToken::new(), &|e| events.lock().unwrap().push(e)).unwrap();
+        assert!(res.success);
+        let step_cmd = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                BuildEvent::Step { command, .. } => Some(command.clone()),
+                _ => None,
+            })
+            .expect("step event emitted");
+        assert_eq!(step_cmd, "true  (in nested/subproj)");
     }
 
     #[test]
@@ -2554,6 +2664,31 @@ mod tests {
                 .unwrap();
         assert_eq!(whole.steps[0].cwd, root);
         assert_eq!(whole.steps[0].args, ["build", "./..."]);
+    }
+
+    #[test]
+    fn dotnet_ef_builds_the_startup_project_then_runs_without_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, app) = (dir.path().join("Data/Data.csproj"), dir.path().join("App/App.csproj"));
+        for file in [&data, &app] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "<Project />").unwrap();
+        }
+        let args = ["migrations".to_owned(), "add".to_owned(), "Init".to_owned()];
+        let plan = super::dotnet_ef_plan(&data, &app, "net10.0", &args).unwrap();
+        assert_eq!(plan.title, "dotnet ef migrations add Data.csproj");
+        let [build, ef] = &plan.steps[..] else { panic!("two steps") };
+        assert_eq!(build.args, ["build", "App.csproj", "-nologo", "-clp:NoSummary", "--framework", "net10.0"]);
+        assert_eq!(build.cwd, app.parent().unwrap());
+        // The tool manifest is found from the migrations project's folder.
+        assert_eq!(ef.cwd, data.parent().unwrap());
+        let (data_arg, app_arg) = (data.to_string_lossy(), app.to_string_lossy());
+        let expected = ["ef", "migrations", "add", "Init", "--project", &data_arg, "--startup-project", &app_arg];
+        assert_eq!(ef.args[..8], expected);
+        assert_eq!(ef.args[8..], ["--framework", "net10.0", "--no-build"]);
+        assert!(!super::dotnet_ef_plan(&data, &app, "", &args).unwrap().steps[1].args.contains(&"--framework".into()));
+        assert!(super::dotnet_ef_plan(&dir.path().join("Gone.csproj"), &app, "", &args).is_err());
+        assert!(super::dotnet_ef_plan(&data, &dir.path().join("App.sln"), "", &args).is_err());
     }
 
     #[test]

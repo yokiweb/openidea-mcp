@@ -15,19 +15,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import {
-  Button,
-  Checkbox,
-  Icon,
-  Input,
-  SplitGroup,
-  SplitHandle,
-  SplitPanel,
-  Tree,
-  type SelectOption,
-  type TreeHandle,
-  T,
-} from "@/ui";
+import { Button, Checkbox, Icon, Input, SplitGroup, SplitHandle, SplitPanel, Tree, type TreeHandle, T } from "@/ui";
 import { fontWeightVars, type CustomColorSchemes, type TextAttributesOverride } from "@/platform/editorSettings";
 import {
   ATTRIBUTES,
@@ -37,6 +25,7 @@ import {
   resolvedSchemeTokens,
   resolvedAttribute,
   CLEAR_COLOR,
+  SCHEMES,
   listSchemes,
   customSchemes,
   inheritChain,
@@ -54,6 +43,8 @@ import { parseIcls, SchemeParseError, importScheme, deleteScheme, exportIcls } f
 import { tx, txPart, useTx } from "@/platform/i18n";
 import { selectPage } from "../../model/staging";
 import { usePlugins } from "@/features/plugins/store";
+import { useContributedSchemes } from "@/platform/themes";
+import { schemeSelectOptions } from "@/workbench/theme";
 
 type Overrides = Record<string, Record<string, TextAttributesOverride>>;
 
@@ -198,9 +189,8 @@ function tokenStyle(attr: AttributeDef | undefined): CSSProperties {
   const bold = attr.defaultBold ? "var(--fw-code-bold, 700)" : "inherit";
   const effect = attr.defaultEffect === "underline" ? "underline" : "none";
   // An inheriting token shows its parent's values while its own are unset, and so on up the chain.
-  const chain = inheritChain(attr);
   const v = (suffix: string, fallback?: string) =>
-    chain.reduceRight<string | undefined>(
+    inheritChain(attr, suffix).reduceRight<string | undefined>(
       (inner, name) => `var(--syn-${name}${suffix}${inner ? `, ${inner}` : ""})`,
       fallback,
     )!;
@@ -968,8 +958,8 @@ const SAMPLES: Record<string, CodeSample> = {
     code: [
       [["// TypeScript", "javascript.lineComment"]],
       [
-        ["const ", "javascript.keyword"],
-        ["KINDS", "javascript.globalVariable"],
+        ["export const ", "javascript.keyword"],
+        ["KINDS", "javascript.exportedVariable"],
         [" = [", "javascript.operator"],
         ['"single', "javascript.string"],
         ["\\n", "javascript.escape"],
@@ -1034,7 +1024,7 @@ const SAMPLES: Record<string, CodeSample> = {
         [" = ", "javascript.operator"],
         ["n", "javascript.parameter"],
         [" + ", "javascript.operator"],
-        ["KINDS", "javascript.globalVariable"],
+        ["KINDS", "javascript.exportedVariable"],
         [".", "javascript.operator"],
         ["length", "javascript.field"],
         [" * ", "javascript.operator"],
@@ -1554,27 +1544,18 @@ const GIT_EDITOR_LINES: { segs: Seg[]; blame?: boolean }[] = [
   { segs: [["}"]] },
 ];
 
-/** A project tree root in the Git preview; its suffix mirrors rootSyncSuffix. */
+/** A project tree root in the Git preview; its suffix mirrors rootBranchSuffix. */
 interface GitPreviewRoot {
   name: string;
   branch: string;
   branchAttr: string;
-  upstream?: string;
-  ahead?: number;
-  behind?: number;
 }
 const GIT_PREVIEW_ROOTS: GitPreviewRoot[] = [
-  { name: "openidea", branch: "main", branchAttr: "gitMasterWithRemote", upstream: "origin/main", ahead: 2, behind: 1 },
+  { name: "openidea", branch: "main", branchAttr: "gitMasterWithRemote" },
   { name: "legacy-app", branch: "master", branchAttr: "gitMasterWithoutRemote" },
   { name: "web-client", branch: "feature/login", branchAttr: "gitLocalBranch" },
-  { name: "api-server", branch: "release/2.0", branchAttr: "gitTrackingBranch", upstream: "origin/release/2.0" },
+  { name: "api-server", branch: "release/2.0", branchAttr: "gitTrackingBranch" },
 ];
-interface GitPreviewSuffixSeg {
-  text: string;
-  attr: string;
-  icon?: "vcs-outgoing" | "vcs-incoming";
-  label?: string;
-}
 
 /** The Git page shows the two real surfaces instead of a code sample: the editor
  *  inline blame widget and the project tree root branch suffix. Each coloured
@@ -1594,36 +1575,6 @@ function GitPreview({
       {text}
     </span>
   );
-  // Mirrors rootSyncSuffix for clean repositories
-  const suffixOf = (root: GitPreviewRoot): GitPreviewSuffixSeg[] => {
-    const { branch, branchAttr, upstream, ahead, behind } = root;
-    const head: GitPreviewSuffixSeg = { text: branch, attr: branchAttr };
-    const counts: GitPreviewSuffixSeg[] = [];
-    if (upstream && ahead)
-      counts.push({
-        text: String(ahead),
-        attr: "gitBranchChanged",
-        icon: "vcs-outgoing",
-        label: tx`${ahead} outgoing commits`,
-      });
-    if (upstream && behind)
-      counts.push({
-        text: String(behind),
-        attr: "gitBranchChanged",
-        icon: "vcs-incoming",
-        label: tx`${behind} incoming commits`,
-      });
-    return [
-      head,
-      ...counts,
-      {
-        text: "/",
-        attr: "gitHeadTags",
-        label: upstream && !counts.length ? tx`Up to date with ${upstream}` : undefined,
-      },
-      { text: "∅", attr: "gitHeadTags", label: tx("No local changes") },
-    ];
-  };
   return (
     <div className={styles.gitPreview} style={vars} aria-label={tx("Color scheme preview")}>
       <div className={styles.gitSection}>
@@ -1675,21 +1626,13 @@ function GitPreview({
                 </span>
                 <span className={styles.gitRootLabel}>{root.name}</span>
                 <span className={styles.gitSuffix}>
-                  {suffixOf(root).map((s, j) => (
-                    <span
-                      // oxlint-disable-next-line react/no-array-index-key -- suffix segments repeat; position is the identity
-                      key={j}
-                      className={`${styles.gitSuffixSegment} ${styles.clickable}`}
-                      style={tokenStyle(A(s.attr))}
-                      role={s.label ? "img" : undefined}
-                      aria-label={s.label}
-                      title={s.label}
-                      onClick={() => click(s.attr)}
-                    >
-                      {s.text}
-                      {s.icon && <Icon name={s.icon} size={12} />}
-                    </span>
-                  ))}
+                  <span
+                    className={`${styles.gitSuffixSegment} ${styles.clickable}`}
+                    style={tokenStyle(A(root.branchAttr))}
+                    onClick={() => click(root.branchAttr)}
+                  >
+                    {root.branch}
+                  </span>
                 </span>
               </span>
             </div>
@@ -1804,6 +1747,8 @@ export function ColorSchemePage({
   const [redGreen = false] = useSetting<boolean>("appearance.redGreenVision", "global");
   const [rawCustoms, setCustoms] = useSetting<CustomColorSchemes>("editor.customSchemes", "global");
   const customs = useMemo(() => customSchemes(rawCustoms), [rawCustoms]);
+  // Theme plugins contribute their themes' editor colours as schemes; subscribe for live updates.
+  const contributed = useContributedSchemes((s) => s.schemes);
   const [report, setReport] = useState("");
   const [busy, setBusy] = useState(false);
   // One scope per page: the scope's own name is the page, not a tree level.
@@ -1906,13 +1851,10 @@ export function ColorSchemePage({
     else delete next[id];
     setOverrides(next);
   };
-  const schemes = listSchemes(customs);
+  const schemes = listSchemes(customs, contributed);
   const sample = SAMPLES[scopes[0] ?? ""] ?? SAMPLES["Language Defaults"]!;
   const schemeName = schemes.find((s) => s.id === id)?.name ?? id;
-  const options: SelectOption[] = [
-    { value: "theme-default", label: "Theme default" },
-    ...schemes.map((s) => ({ value: s.id, label: s.name })),
-  ];
+  const options = schemeSelectOptions(customs, scheme, contributed);
   const handlers = useRef<Record<string, (path?: string) => Promise<void>>>({});
   useEffect(() => {
     handlers.current = {
@@ -1934,7 +1876,10 @@ export function ColorSchemePage({
             ?.replace(/\.[^.]+$/, "") || "Imported scheme";
         const parsed = parseIcls(await readDesktopText(path), fallbackName);
         let overwrite = false;
-        if (schemes.some((s) => s.name === parsed.scheme.name)) {
+        // A theme plugin's scheme shares its theme's name but is not an import target: only the
+        // built-in and imported schemes can collide with the imported name.
+        const taken = new Set([...SCHEMES.map((s) => s.name), ...Object.values(customs).map((s) => s.name)]);
+        if (taken.has(parsed.scheme.name)) {
           const canOverwrite = Object.values(customs).some((s) => s.name === parsed.scheme.name);
           const { button } = await ask({
             title: tx("Import Scheme"),

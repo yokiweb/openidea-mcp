@@ -279,6 +279,12 @@ fn no_program() -> &'static std::ffi::OsStr {
 /// driver ([`filter_overrides_from`] empties those); signing, transport and credential helpers
 /// are not covered.
 pub fn restrict(cmd: &mut Command) {
+    restrict_repository_programs(cmd);
+    // Older Git versions ignore GIT_NO_LAZY_FETCH. Restricted reads need no transports.
+    cmd.env("GIT_ALLOW_PROTOCOL", "");
+}
+
+fn restrict_repository_programs(cmd: &mut Command) {
     for setting in RESTRICTED_CONFIG {
         cmd.arg("-c").arg(setting);
     }
@@ -296,8 +302,65 @@ pub fn restrict(cmd: &mut Command) {
 /// writes HEAD's subject into its own message in that encoding.
 pub(crate) const UTF8_LOG_OUTPUT: [&str; 2] = ["-c", "i18n.logOutputEncoding=UTF-8"];
 
+/// Adds git arguments. On Windows an MSYS2 or Cygwin `git.exe` (`msys64\usr\bin\git.exe`) expands
+/// unquoted wildcards, braces and quotes itself, turning `main^{commit}` into `main^commit`,
+/// `*.rs` into file names and `don't` into `dont`, so those arguments are always quoted; any
+/// other `git.exe` reads them the same.
+fn add_args<I, S>(cmd: &mut Command, args: I) -> &mut Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    for arg in args {
+        let arg = arg.as_ref();
+        #[cfg(windows)]
+        if let Some(quoted) = arg.to_str().and_then(quoted_against_globbing) {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(quoted);
+            continue;
+        }
+        cmd.arg(arg);
+    }
+    cmd
+}
+
+/// `arg` in double quotes (the Windows command-line rules) when Cygwin would glob it unquoted.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quoted_against_globbing(arg: &str) -> Option<String> {
+    // The characters that make Cygwin's `globify` rewrite a word.
+    if !arg.starts_with('~') && !arg.contains(['?', '*', '[', '"', '\'', '(', ')', '{', '}']) {
+        return None;
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+            }
+        }
+        if c != '\\' {
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    Some(out)
+}
+
 /// Builds a `git` command with the environment every invocation needs.
 pub(crate) fn command(root: &Path) -> IdeResult<Command> {
+    command_with_transport(root, false)
+}
+
+fn command_with_transport(root: &Path, settings_transport: bool) -> IdeResult<Command> {
     let restricted = !crate::execution_allowed();
     let binary = if restricted {
         detected_git().ok_or_else(|| IdeError::unavailable("git executable not found"))?.to_path_buf()
@@ -305,7 +368,9 @@ pub(crate) fn command(root: &Path) -> IdeResult<Command> {
         git_binary()?
     };
     let mut cmd = Command::new(binary);
-    if restricted {
+    if restricted && settings_transport {
+        restrict_repository_programs(&mut cmd);
+    } else if restricted {
         restrict(&mut cmd);
     }
     cmd.current_dir(root)
@@ -428,7 +493,7 @@ fn run_raw_env_once(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    cmd.args(args)
+    add_args(&mut cmd, args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -607,6 +672,17 @@ pub(crate) fn run_bounded_env(
     let out = run_capture(root, args, None, cancel, max, Credentials::Interactive, env)?;
     if out.code == Some(0) { Ok(out) } else { Err(failure(args, &out.stderr, &out.stdout, out.code)) }
 }
+
+pub(crate) fn run_bounded_with_input(
+    root: &Path,
+    args: &[&str],
+    input: &[u8],
+    max: usize,
+    env: &[(&str, &std::ffi::OsStr)],
+) -> IdeResult<Output> {
+    run_capture(root, args, Some(input), &CancellationToken::new(), max, Credentials::Saved, env)
+}
+
 /// Quiet transport that may still obtain credentials from the IDE's saved store.
 pub(crate) fn run_with_saved_credentials(root: &Path, args: &[&str], cancel: &CancellationToken) -> IdeResult<Output> {
     let out = run_with_saved_credentials_raw(root, args, cancel)?;
@@ -634,7 +710,18 @@ fn suppress_credential_prompts(cmd: &mut Command) {
     }
 }
 
+pub(crate) fn settings_transport(
+    root: &Path,
+    args: &[&str],
+    cancel: &CancellationToken,
+    prompts: bool,
+) -> IdeResult<Output> {
+    let max = if prompts { usize::MAX } else { 1 << 20 };
+    run_capture(root, args, None, cancel, max, Credentials::SettingsSync { prompts }, &[])
+}
+
 enum Credentials {
+    SettingsSync { prompts: bool },
     Interactive,
     Saved,
 }
@@ -651,12 +738,12 @@ fn run_capture(
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
     }
-    let mut cmd = command(root)?;
+    let mut cmd = command_with_transport(root, matches!(credentials, Credentials::SettingsSync { .. }))?;
     match credentials {
-        Credentials::Interactive => {}
-        Credentials::Saved => suppress_credential_prompts(&mut cmd),
+        Credentials::Interactive | Credentials::SettingsSync { prompts: true } => {}
+        Credentials::Saved | Credentials::SettingsSync { prompts: false } => suppress_credential_prompts(&mut cmd),
     }
-    cmd.args(args).envs(env.iter().copied());
+    add_args(&mut cmd, args).envs(env.iter().copied());
     let refresh = IndexRefresh::before(root, args, env);
     let mut session = CommandSession::start(&mut cmd);
     let out = capture_command(cmd, stdin, cancel, max, "git")?;
@@ -848,7 +935,7 @@ pub(crate) fn run_cancellable_lines(
         return Err(IdeError::cancelled());
     }
     let mut cmd = command(root)?;
-    cmd.args(args);
+    add_args(&mut cmd, args);
     let mut session = CommandSession::start(&mut cmd);
     let out = capture_with_stdout(cmd, None, cancel, StdoutSink::Lines(on_line), STDERR_MAX, false, "git")?;
     session.finish(out.code == Some(0), &String::from_utf8_lossy(&out.stderr));
@@ -1010,7 +1097,7 @@ fn run_streaming_command(
     if silent {
         suppress_credential_prompts(&mut cmd);
     }
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    add_args(&mut cmd, args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     own_group(&mut cmd);
     tracing::debug!(?args, "git (streaming)");
     let mut session = CommandSession::start(&mut cmd);
@@ -1151,6 +1238,50 @@ fn spawn_reader(
 }
 
 #[cfg(test)]
+mod glob_quoting_tests {
+    use super::quoted_against_globbing as quoted;
+
+    #[test]
+    fn arguments_cygwin_would_glob_are_quoted() {
+        assert_eq!(quoted("refs/heads/main^{commit}").as_deref(), Some(r#""refs/heads/main^{commit}""#));
+        assert_eq!(quoted("@{u}..HEAD").as_deref(), Some(r#""@{u}..HEAD""#));
+        assert_eq!(quoted("*.rs").as_deref(), Some(r#""*.rs""#));
+        assert_eq!(quoted("a[1]?").as_deref(), Some(r#""a[1]?""#));
+        assert_eq!(quoted("don't (yet)").as_deref(), Some(r#""don't (yet)""#));
+        assert_eq!(quoted("~/notes").as_deref(), Some(r#""~/notes""#));
+        // Backslashes stay literal except before a quote and at the end (Windows rules).
+        assert_eq!(quoted(r"C:\src\*.rs").as_deref(), Some(r#""C:\src\*.rs""#));
+        assert_eq!(quoted(r"x{1}\").as_deref(), Some(r#""x{1}\\""#));
+        assert_eq!(quoted(r#"say "{hi}""#).as_deref(), Some(r#""say \"{hi}\"""#));
+        assert_eq!(quoted(r#"a\"{b}"#).as_deref(), Some(r#""a\\\"{b}""#));
+        // Nothing to expand: left to the standard quoting.
+        for plain in ["rev-parse", "--verify", "HEAD~2", "refs/heads/feature/x", r"C:\a b\c", "a~b", ""] {
+            assert_eq!(quoted(plain), None, "{plain}");
+        }
+    }
+
+    /// The quoted form reaches a program as the original argument.
+    #[cfg(windows)]
+    #[test]
+    fn quoted_arguments_reach_git_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = |args: &[&str]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(dir.path());
+            super::add_args(&mut cmd, args);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        ok(&["init", "-q"]);
+        ok(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "{x} * don't"]);
+        let head = ok(&["rev-parse", "HEAD"]);
+        assert_eq!(ok(&["rev-parse", "--verify", "HEAD^{commit}"]), head);
+        assert_eq!(ok(&["log", "-1", "--format=%s"]), "{x} * don't");
+    }
+}
+
+#[cfg(test)]
 mod command_session_tests {
     use super::*;
 
@@ -1191,6 +1322,7 @@ mod restrict_tests {
     fn restrict_names_a_verifier_git_opens_directly_and_cannot_find() {
         let mut cmd = Command::new("git");
         restrict(&mut cmd);
+        assert_eq!(cmd.get_envs().find(|(key, _)| *key == "GIT_ALLOW_PROTOCOL").unwrap().1, Some("".as_ref()));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         let programs: Vec<_> = args.iter().filter_map(|arg| arg.split_once(".program=")).collect();
         assert_eq!(programs.len(), 4, "{args:?}");
@@ -1508,7 +1640,12 @@ mod untrusted_tests {
         let args = ["diff", "--cached", "--name-status", "-z", "HEAD", "--"];
         assert!(run_env(root, &args, None, &[]).is_ok());
 
-        let other_owner = [("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1"))];
+        // CI runner images trust every directory (`safe.directory = *` in system/global config).
+        let other_owner = [
+            ("GIT_TEST_ASSUME_DIFFERENT_OWNER", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
+            ("GIT_CONFIG_GLOBAL", std::ffi::OsStr::new("/dev/null")),
+        ];
         let Err(error) = run_env(root, &args, None, &other_owner) else { panic!("the diff succeeded") };
         let message = error.message;
         assert!(message.contains("dubious ownership") && message.contains("safe.directory"), "{message}");

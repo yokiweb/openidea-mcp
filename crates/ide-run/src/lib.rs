@@ -3,6 +3,7 @@
 mod config;
 mod detect;
 pub mod dotnet;
+pub mod dotnet_tests;
 pub mod envfile;
 mod external;
 pub mod go;
@@ -31,7 +32,7 @@ pub use detect::cmake::cache as cmake_cache;
 pub use detect::cmake::presets::{listed as cmake_listed_profiles, load as cmake_presets, profiles as cmake_profiles};
 pub use detect::cmake::toolchain as cmake_toolchain;
 pub use detect::cmake::{build_configs as cmake_build_configs, file_api as cmake_file_api, prepare as prepare_cmake};
-pub use process::{DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
+pub use process::{CondaEnvironment, DetachedProcessKills, DirectStop, ProcessManager, StartOptions};
 
 use ide_core::{IdeResult, RunId};
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,14 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// Replaces both Compose launch fields; an absent pair inherits the target's current values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeOverride {
+    pub ports: Vec<String>,
+    pub run_options: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RunExtras {
@@ -197,6 +206,9 @@ pub struct RunExtras {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[specta(optional)]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    pub compose_override: Option<ComposeOverride>,
     /// The test framework a test configuration runs when detection recognised one that the
     /// command line doesn't name (a `package.json` script running `playwright test`): picks the
     /// test output parser and how a single test is selected.
@@ -240,6 +252,7 @@ impl Default for RunExtras {
             emulate_terminal: false,
             stop_command: None,
             target: None,
+            compose_override: None,
             test_runner: None,
             watch: false,
             executor: None,
@@ -323,6 +336,29 @@ pub fn detect_with_cmake(
     detect::detect_with_cmake(root, excluded_poms, cmake, toolchains)
 }
 
+/// Detects only CMake configurations (avoiding unrelated language detectors).
+pub fn detect_cmake(
+    root: &Path,
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_cmake_only(root, cmake, toolchains, skip_dir)
+}
+
+/// Like [`detect_with_cmake`], skipping subdirectories for which `skip_dir` returns `true`
+/// (user-excluded folders, Project Structure excludes, and detected linked worktrees).
+/// Pass `None` for `excluded_poms` to skip Maven discovery entirely.
+pub fn detect_with_cmake_skipping(
+    root: &Path,
+    excluded_poms: Option<&[PathBuf]>,
+    cmake: &ide_core::settings::CMakeSettings,
+    toolchains: &[ide_core::settings::Toolchain],
+    skip_dir: &dyn Fn(&Path) -> bool,
+) -> Vec<RunConfig> {
+    detect::detect_with_cmake_skipping(root, excluded_poms, cmake, toolchains, skip_dir)
+}
+
 /// Saved configurations (and removed ids) of the active CMake profile that still carry the ids
 /// it had when every profile was detected (`cmake:profile:<n>:…`), renamed to the ids detection
 /// gives them now, so their program arguments, environment and before-launch tasks still apply.
@@ -363,9 +399,9 @@ pub fn refresh_saved_cmake_profiles(saved: &mut [RunConfig], detected: &[RunConf
     }
 }
 
-/// Configurations of the Maven / Gradle builds a user linked in `dirs`, at any depth below `root` or outside it.
-pub fn detect_builds(root: &Path, dirs: &[PathBuf]) -> Vec<RunConfig> {
-    detect::detect_builds(root, dirs)
+/// Configurations of the Maven / Gradle builds a user linked explicitly, at any depth below `root` or outside it.
+pub fn detect_builds(root: &Path, maven: &[PathBuf], gradle: &[PathBuf]) -> Vec<RunConfig> {
+    detect::detect_builds(root, maven, gradle)
 }
 
 /// Reads `<root>/.openidea/run.toml`; a missing file yields no configs.

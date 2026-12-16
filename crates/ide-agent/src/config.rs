@@ -7,26 +7,49 @@ use crate::model::{
 };
 use serde_json::{Value, json};
 
-/// Cursor exposes execution modes over ACP, but leaves approval policy to its client.
+/// Client-side approvals for ACP agents without their own bypass setting.
+pub(crate) const CLIENT_APPROVAL: &str = "openidea.approval";
+/// Cursor keeps the original setting id and global defaults for saved tasks.
 pub(crate) const CURSOR_APPROVAL: &str = "openidea.cursor.approval";
 
-pub(crate) fn add_client_options(provider: &str, config: &mut Vec<AgentConfigOption>) {
-    if provider != "cursor" || config.iter().any(|o| o.id == CURSOR_APPROVAL) {
+pub(crate) fn is_client_approval(id: &str) -> bool {
+    matches!(id, CLIENT_APPROVAL | CURSOR_APPROVAL)
+}
+
+fn agent_can_bypass(config: &[AgentConfigOption]) -> bool {
+    config.iter().any(|o| {
+        !is_client_approval(&o.id)
+            && o.category.as_deref().and_then(bypass_value).is_some_and(|b| o.values.iter().any(|v| b(&v.value)))
+    })
+}
+
+pub(crate) fn add_client_options(spec: &crate::provider::ProviderSpec, config: &mut Vec<AgentConfigOption>) {
+    let id = if spec.base_id() == "cursor" {
+        CURSOR_APPROVAL
+    } else if spec.driver == crate::provider::Driver::Acp && !agent_can_bypass(config) {
+        CLIENT_APPROVAL
+    } else {
+        config.retain(|o| !is_client_approval(&o.id));
+        return;
+    };
+    config.retain(|o| !is_client_approval(&o.id) || o.id == id);
+    if config.iter().any(|o| o.id == id) {
         return;
     }
     config.push(AgentConfigOption {
-        id: CURSOR_APPROVAL.into(),
+        id: id.into(),
         name: "Approvals".into(),
-        description: Some("Tool approvals for this Cursor conversation".into()),
+        description: Some("Tool approvals for this conversation".into()),
         category: Some("approval".into()),
         current: Some("ask".into()),
         default_value: Some("ask".into()),
         via: AgentConfigVia::Option,
+        boolean: None,
         values: vec![
             AgentConfigValue {
                 value: "ask".into(),
                 name: "Ask for approval".into(),
-                description: Some("Show permission requests from Cursor".into()),
+                description: Some("Show permission requests from the agent".into()),
                 cost_category: None,
                 usage_multiplier: None,
                 pricing: None,
@@ -46,6 +69,9 @@ pub(crate) fn add_client_options(provider: &str, config: &mut Vec<AgentConfigOpt
 /// Whether the current settings approve tool requests without asking: a bypass mode,
 /// an allow-all permissions option, or a bypass approval policy.
 pub(crate) fn bypass_approvals(config: &[AgentConfigOption]) -> bool {
+    if config.iter().any(|o| is_client_approval(&o.id) && o.current.as_deref() == Some("bypass")) {
+        return true;
+    }
     let selected = |category: &str| {
         config.iter().find(|o| o.category.as_deref() == Some(category)).and_then(|o| o.current.as_deref())
     };
@@ -106,7 +132,7 @@ pub(crate) fn ask_for_approvals(config: &mut [AgentConfigOption]) {
 
 /// Moves approval-bearing options (`mode`, `permissions`, `approval`) to their approving value.
 pub(crate) fn apply_bypass_approvals(config: &mut [AgentConfigOption]) {
-    for option in config {
+    for option in config.iter_mut().filter(|o| o.id != CLIENT_APPROVAL) {
         let Some(bypass) = option.category.as_deref().and_then(bypass_value) else { continue };
         if let Some(value) = option.values.iter().find(|v| bypass(&v.value)) {
             option.current = Some(value.value.clone());
@@ -143,11 +169,11 @@ fn upsert_choice(wanted: &mut Vec<crate::model::AgentConfigChoice>, id: &str, va
 }
 
 pub(crate) fn is_approval_option(opt: &AgentConfigOption) -> bool {
-    opt.id == CURSOR_APPROVAL || matches!(opt.category.as_deref(), Some("mode" | "permissions" | "approval"))
+    is_client_approval(&opt.id) || matches!(opt.category.as_deref(), Some("mode" | "permissions" | "approval"))
 }
 
 pub(crate) fn is_approval_option_id(id: &str) -> bool {
-    id == CURSOR_APPROVAL || matches!(id, "mode" | "allow_all" | "permissions" | "approval" | "approval_policy")
+    is_client_approval(id) || matches!(id, "mode" | "allow_all" | "permissions" | "approval" | "approval_policy")
 }
 
 fn wanted_val(wanted: &[crate::model::AgentConfigChoice], id: &str) -> Option<String> {
@@ -179,7 +205,7 @@ pub(crate) fn clamp_automation_permissions(
         wanted.retain(|c| match c.id.as_str() {
             "mode" => !is_bypass_mode(&c.value),
             "allow_all" | "permissions" => !matches!(c.value.to_ascii_lowercase().as_str(), "on" | "true"),
-            "approval" | CURSOR_APPROVAL => !c.value.eq_ignore_ascii_case("bypass"),
+            "approval" | CLIENT_APPROVAL | CURSOR_APPROVAL => !c.value.eq_ignore_ascii_case("bypass"),
             "approval_policy" => !c.value.eq_ignore_ascii_case("never"),
             _ => true,
         });
@@ -394,6 +420,75 @@ pub(crate) fn verify_automation_ceiling(
     Ok(())
 }
 
+/// Forces `config` and `wanted` onto a read-only / plan mode where `provider` offers one and
+/// disables auto-approval switches, so a Judge task never runs with write/bypass defaults.
+pub(crate) fn apply_judge_read_only(
+    provider: &str,
+    config: &mut [AgentConfigOption],
+    wanted: &mut Vec<crate::model::AgentConfigChoice>,
+) {
+    wanted.retain(|c| !is_approval_option_id(&c.id));
+    ask_for_approvals(config);
+
+    let set_mode = |config: &mut [AgentConfigOption],
+                    wanted: &mut Vec<crate::model::AgentConfigChoice>,
+                    candidates: &[&str],
+                    fallback: Option<&str>| {
+        if let Some(opt) = config.iter_mut().find(|o| o.id == "mode" || o.category.as_deref() == Some("mode")) {
+            let found = candidates.iter().find_map(|cand| {
+                opt.values
+                    .iter()
+                    .find(|v| {
+                        v.value.eq_ignore_ascii_case(cand)
+                            || v.value.rsplit(['#', '/']).next().is_some_and(|tail| tail.eq_ignore_ascii_case(cand))
+                    })
+                    .map(|v| v.value.clone())
+            });
+            if let Some(val) = found {
+                let id = opt.id.clone();
+                opt.current = Some(val.clone());
+                upsert_choice(wanted, &id, &val);
+                return;
+            }
+        }
+        if let Some(fb) = fallback {
+            upsert_choice(wanted, "mode", fb);
+        }
+    };
+
+    match provider {
+        "claude" | "claude-acp" => {
+            set_mode(config, wanted, &["plan", "default"], Some("plan"));
+        }
+        "codex" | "codex-acp" => {
+            set_mode(config, wanted, &["read-only", "ask"], Some("read-only"));
+        }
+        "copilot" => {
+            upsert_choice(wanted, "allow_all", "off");
+            if let Some(opt) = config.iter_mut().find(|o| o.id == "allow_all") {
+                opt.current = Some("off".into());
+            }
+            set_mode(config, wanted, &["plan", "ask"], Some("plan"));
+        }
+        "cursor" => {
+            upsert_choice(wanted, CURSOR_APPROVAL, "ask");
+            if let Some(opt) = config.iter_mut().find(|o| o.id == CURSOR_APPROVAL) {
+                opt.current = Some("ask".into());
+            }
+            set_mode(config, wanted, &["ask", "plan"], None);
+        }
+        _ => {
+            set_mode(config, wanted, &["read-only", "readonly", "plan", "ask"], None);
+        }
+    }
+
+    for opt in config.iter().filter(|o| is_approval_option(o)) {
+        if let Some(cur) = opt.current.as_deref() {
+            upsert_choice(wanted, &opt.id, cur);
+        }
+    }
+}
+
 /// The settings in a `session/new` or `session/load` result: its select `configOptions`,
 /// plus the older `modes` / `models` fields for what those don't cover.
 pub(crate) fn options_of(result: &Value) -> Vec<AgentConfigOption> {
@@ -444,13 +539,19 @@ pub(crate) fn is_per_model_option(o: &AgentConfigOption) -> bool {
         || is_per_model_option_id(&o.id)
 }
 
-/// A `configOptions` array; only select options are kept (the UI shows them as dropdowns).
+/// A `configOptions` array; select and boolean options are kept (the UI shows them as
+/// dropdowns and toggles). ACP booleans carry no value list, so their two states are
+/// synthesized as `"false"` / `"true"` — the shape the composer already renders as a toggle.
 pub(crate) fn parse_options(options: &Value) -> Vec<AgentConfigOption> {
     let Some(list) = options.as_array() else { return Vec::new() };
     list.iter()
-        .filter(|o| o.get("type").and_then(Value::as_str).is_none_or(|t| t == "select"))
+        .filter(|o| matches!(o.get("type").and_then(Value::as_str), None | Some("select" | "boolean")))
         .filter_map(|o| {
             let id = o.get("id").or_else(|| o.get("configId")).and_then(Value::as_str)?.to_owned();
+            if is_client_approval(&id) {
+                return None;
+            }
+            let boolean = o.get("type").and_then(Value::as_str) == Some("boolean");
             let mut values = Vec::new();
             for v in o.get("options").and_then(Value::as_array).into_iter().flatten() {
                 // Grouped options: `{ group, name, options: [...] }`.
@@ -459,8 +560,20 @@ pub(crate) fn parse_options(options: &Value) -> Vec<AgentConfigOption> {
                     None => values.extend(value_of(v)),
                 }
             }
-            let current = str_of(o, "currentValue");
-            let default_value = str_of(o, "defaultValue").or_else(|| current.clone());
+            let (current, default_value) = if boolean {
+                values = [("false", "Off"), ("true", "On")]
+                    .into_iter()
+                    .filter_map(|(value, name)| value_of(&json!({ "value": value, "name": name })))
+                    .collect();
+                // The spec's `currentValue` holds the bool; older bindings name it `currentBool`.
+                let current = bool_of(o, "currentValue").or_else(|| bool_of(o, "currentBool"));
+                let default = bool_of(o, "default").or_else(|| current.clone());
+                (current, default)
+            } else {
+                let current = str_of(o, "currentValue");
+                let default = str_of(o, "defaultValue").or_else(|| current.clone());
+                (current, default)
+            };
             Some(AgentConfigOption {
                 name: str_of(o, "name").unwrap_or_else(|| id.clone()),
                 description: str_of(o, "description"),
@@ -477,6 +590,7 @@ pub(crate) fn parse_options(options: &Value) -> Vec<AgentConfigOption> {
                 default_value,
                 values,
                 via: AgentConfigVia::Option,
+                boolean: boolean.then_some(true),
                 id,
             })
         })
@@ -503,11 +617,29 @@ pub(crate) fn merge_update(config: &mut Vec<AgentConfigOption>, options: &Value)
         }
     }
     let covered = |o: &AgentConfigOption| fresh.iter().any(|f| f.category.is_some() && f.category == o.category);
-    config.retain(|o| o.id == CURSOR_APPROVAL || (o.via != AgentConfigVia::Option && !covered(o)));
+    config.retain(|o| is_client_approval(&o.id) || (o.via != AgentConfigVia::Option && !covered(o)));
     let legacy = std::mem::take(config);
     config.extend(fresh);
     config.extend(legacy);
     config.retain(|o| !o.values.is_empty());
+}
+
+pub(crate) fn merge_session_update(
+    spec: &crate::provider::ProviderSpec,
+    config: &mut Vec<AgentConfigOption>,
+    options: &Value,
+    wanted: &[crate::AgentConfigChoice],
+) {
+    let had_client_option = config.iter().any(|o| is_client_approval(&o.id));
+    merge_update(config, options);
+    add_client_options(spec, config);
+    if !had_client_option
+        && let Some(option) = config.iter_mut().find(|o| is_client_approval(&o.id))
+        && let Some(value) = wanted.iter().find(|choice| choice.id == option.id)
+        && option.values.iter().any(|allowed| allowed.value == value.value)
+    {
+        option.current = Some(value.value.clone());
+    }
 }
 
 /// `current_mode_update`.
@@ -520,6 +652,10 @@ pub(crate) fn set_mode(config: &mut [AgentConfigOption], mode: &str) {
 /// The request (method, params without the session id) that sets `option` to `value`.
 pub(crate) fn set_request(option: &AgentConfigOption, value: &str) -> (&'static str, Value) {
     match option.via {
+        // ACP booleans take a JSON bool and name their kind on the request.
+        AgentConfigVia::Option if option.boolean == Some(true) => {
+            ("session/set_config_option", json!({ "configId": option.id, "type": "boolean", "value": value == "true" }))
+        }
         AgentConfigVia::Option => ("session/set_config_option", json!({ "configId": option.id, "value": value })),
         AgentConfigVia::Mode => ("session/set_mode", json!({ "modeId": value })),
         AgentConfigVia::Model => ("session/set_model", json!({ "modelId": value })),
@@ -660,6 +796,7 @@ fn legacy(
         current,
         values,
         via,
+        boolean: None,
     }
 }
 
@@ -703,6 +840,11 @@ fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// A JSON bool as the `"true"` / `"false"` a boolean option's `values` use.
+fn bool_of(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_bool).map(|b| b.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,10 +876,19 @@ mod tests {
             "models": {"currentModelId": "m1", "availableModels": [{"modelId": "m1", "name": "One"}]}
         });
         let c = options_of(&r);
-        assert_eq!(ids(&c), [("mode", Some("plan")), ("effort", Some("medium")), ("model", Some("m1"))]);
+        assert_eq!(
+            ids(&c),
+            [("mode", Some("plan")), ("effort", Some("medium")), ("fast", Some("false")), ("model", Some("m1"))]
+        );
         assert_eq!(c[1].values.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["low", "Medium"]);
         assert_eq!(set_request(&c[0], "default").0, "session/set_config_option");
-        assert_eq!(set_request(&c[2], "m1"), ("session/set_model", json!({"modelId": "m1"})));
+        assert_eq!(set_request(&c[3], "m1"), ("session/set_model", json!({"modelId": "m1"})));
+        // A boolean option (`fast`) is kept as a toggle rather than dropped, and sets a JSON bool.
+        assert_eq!((c[2].category.as_deref(), c[2].boolean), (Some("model_config"), Some(true)));
+        assert_eq!(
+            set_request(&c[2], "true"),
+            ("session/set_config_option", json!({"configId": "fast", "type": "boolean", "value": true}))
+        );
     }
 
     #[test]
@@ -930,6 +1081,40 @@ mod tests {
         assert_eq!(
             c.iter().map(|o| o.default_value.as_deref()).collect::<Vec<_>>(),
             [Some("ask"), Some("off"), Some("ask")]
+        );
+    }
+
+    /// An ACP `type: "boolean"` config option: no value list on the wire, a JSON bool for its
+    /// state, and a JSON bool — not a string — on the way back.
+    #[test]
+    fn boolean_config_options_are_kept_and_set_as_bools() {
+        let c = options_of(&json!({"configOptions": [
+            {"id": "show_thinking", "name": "Show thinking", "category": "model_config",
+             "type": "boolean", "currentValue": true, "default": false}
+        ]}));
+        assert_eq!(c.len(), 1, "a boolean option is not dropped");
+        let thinking = &c[0];
+        assert_eq!(thinking.boolean, Some(true));
+        assert_eq!(thinking.current.as_deref(), Some("true"));
+        assert_eq!(thinking.default_value.as_deref(), Some("false"));
+        // The two states are synthesized, so the composer's toggle finds its on/off values.
+        assert_eq!(
+            thinking.values.iter().map(|v| (v.value.as_str(), v.name.as_str())).collect::<Vec<_>>(),
+            [("false", "Off"), ("true", "On")]
+        );
+        assert_eq!(
+            set_request(thinking, "false"),
+            ("session/set_config_option", json!({"configId": "show_thinking", "type": "boolean", "value": false}))
+        );
+        // Select options keep sending their value as a string.
+        let select = &options_of(&json!({"configOptions": [{
+            "id": "mode", "category": "mode", "type": "select", "currentValue": "ask",
+            "options": [{"value": "ask"}]
+        }]}))[0];
+        assert_eq!(select.boolean, None);
+        assert_eq!(
+            set_request(select, "ask"),
+            ("session/set_config_option", json!({"configId": "mode", "value": "ask"}))
         );
     }
 

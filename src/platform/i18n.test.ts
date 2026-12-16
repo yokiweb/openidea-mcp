@@ -304,14 +304,20 @@ describe("catalogs", () => {
   const OWN_SCRIPT = new Set(["zh", "ko"]);
   /** Product names intentionally kept as written in every locale. */
   const SAME_AS_ENGLISH = new Set([
+    // The feature name, as the agents call it.
+    "Swarm",
     "SCREAMING_SNAKE_CASE",
     "camelCase",
+    // Microsoft's product name, the .NET project menu's EF Core submenu.
+    "Entity Framework Core",
     // PostgreSQL storage parameters, the placeholder of Modify Table's Storage options field.
     "fillfactor=70, autovacuum_enabled=false",
     // The placeholder of an Xcode run configuration's project or workspace field.
     "App.xcodeproj",
     // The Swift settings field naming the Xcode a project uses.
     "Xcode",
+    // The Android settings page, named after the platform as in Android Studio.
+    "Android",
     // Apple platforms, the sections of the Xcode project wizard.
     "iOS",
     "macOS",
@@ -322,6 +328,7 @@ describe("catalogs", () => {
     "Subversion",
     "svn:ignore",
     "Flutter DevTools",
+    "openidea-pair:…",
     // The package index's name, as a project link in the Python Packages tool window.
     "PyPI",
     // Pub / Flutter command names on the pubspec.yaml banner.
@@ -340,6 +347,8 @@ describe("catalogs", () => {
     // The OpenPGP signing format, in Configure GPG Signature.
     "OpenPGP",
     "URL",
+    // The sync protocol's name, kept as written in every locale.
+    "WebDAV",
     // The character set's name, as the Memory View's text column header.
     "ASCII",
     "ID:",
@@ -364,6 +373,8 @@ describe("catalogs", () => {
     "Go",
     "Rust",
     "Kotlin",
+    "Groovy",
+    "Hibernate",
     "Swift",
     "Claude Code",
     "GitHub Copilot",

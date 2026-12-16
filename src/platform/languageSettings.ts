@@ -148,11 +148,16 @@ export interface ModuleStructureValid {
   dependencies: ModuleDependencyValid[];
 }
 
+export const FACET_KINDS = ["groovy", "hibernate", "jpa", "javaee", "kotlin", "spring", "web"] as const;
+export type FacetKind = (typeof FACET_KINDS)[number];
+export const WEB_DESCRIPTOR_VERSIONS = ["2.4", "2.5", "3.0", "3.1", "4.0", "5.0", "6.0", "6.1"] as const;
+
 export interface FacetConfigValid {
-  kind: "web" | "spring" | "jpa";
+  kind: FacetKind;
   module: string;
   descriptor: string;
   webRoot: string;
+  descriptorVersion?: string;
 }
 
 export type ArtifactKindValid = "jar" | "war" | "warExploded";
@@ -196,6 +201,10 @@ export interface LanguagesValid {
   flutter: { sdk: string };
   /** `Xcode.app` (or its `Contents/Developer`) the project's Apple tools use; empty = `xcode-select`'s. */
   swift: { xcode: string };
+  /** Android SDK folder (empty = `local.properties` / `ANDROID_HOME` / default) and build variants by Gradle path. */
+  android: { sdk: string; buildVariants: Record<string, string> };
+  /** The running Unity Editor imports saved files. */
+  unity: { refreshOnSave: boolean };
   node: {
     runTarget: string;
     interpreter: string;
@@ -214,6 +223,7 @@ export interface LanguagesValid {
     toolchain: string;
     stdlib: string;
     checkOnSave: boolean;
+    checkOnTheFly: boolean;
     checkCommand: "check" | "clippy";
     rustfmtArgs: string;
   };
@@ -252,6 +262,7 @@ export interface LanguagesValid {
       userSettings: string;
       toolchains: string;
       localRepository: string;
+      autoDiscover: boolean;
       unlinkedProjects: string[];
       linkedProjects: string[];
       daemon: boolean;
@@ -309,7 +320,7 @@ export interface ProjectStructureValid {
   modules: Record<string, ModuleStructureValid>;
   /** Project-level libraries. */
   libraries: ProjectLibraryValid[];
-  /** Module framework facets (`web`, `spring`, `jpa`). */
+  /** Module framework facets. */
   facets: FacetConfigValid[];
   /** Packaging artifacts (`jar`, `war`, `warExploded`). */
   artifacts: ArtifactConfigValid[];
@@ -348,9 +359,11 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
   zig: { zig: "" },
   flutter: { sdk: "" },
   swift: { xcode: "" },
+  android: { sdk: "", buildVariants: {} },
+  unity: { refreshOnSave: true },
   node: { runTarget: "", interpreter: "", packageManager: "", runtime: "" },
   php: { runTarget: "", interpreter: "", languageLevel: "", includePaths: [], stubs: [], phpstanConfig: "" },
-  rust: { toolchain: "", stdlib: "", checkOnSave: true, checkCommand: "check", rustfmtArgs: "" },
+  rust: { toolchain: "", stdlib: "", checkOnSave: true, checkOnTheFly: false, checkCommand: "check", rustfmtArgs: "" },
   go: {
     goroot: "",
     gopath: "",
@@ -378,6 +391,7 @@ export const DEFAULT_LANGUAGES: LanguagesValid = {
       userSettings: "",
       toolchains: "",
       localRepository: "",
+      autoDiscover: true,
       unlinkedProjects: [],
       linkedProjects: [],
       daemon: false,
@@ -515,6 +529,8 @@ export function validateLanguages(raw: unknown): LanguagesValid {
   const zig = obj(l.zig);
   const flutter = obj(l.flutter);
   const swift = obj(l.swift);
+  const android = obj(l.android);
+  const unity = obj(l.unity);
   const node = obj(l.node);
   const php = obj(l.php);
   const rust = obj(l.rust);
@@ -550,6 +566,15 @@ export function validateLanguages(raw: unknown): LanguagesValid {
     zig: { zig: text(zig.zig, d.zig.zig) },
     flutter: { sdk: text(flutter.sdk, d.flutter.sdk) },
     swift: { xcode: text(swift.xcode, d.swift.xcode) },
+    android: {
+      sdk: text(android.sdk, d.android.sdk),
+      buildVariants: Object.fromEntries(
+        Object.entries(obj(android.buildVariants)).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      ),
+    },
+    unity: { refreshOnSave: bool(unity.refreshOnSave, d.unity.refreshOnSave) },
     node: {
       runTarget: text(node.runTarget, ""),
       interpreter: text(node.interpreter, d.node.interpreter),
@@ -568,6 +593,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
       toolchain: text(rust.toolchain, d.rust.toolchain),
       stdlib: text(rust.stdlib, d.rust.stdlib),
       checkOnSave: bool(rust.checkOnSave, d.rust.checkOnSave),
+      checkOnTheFly: bool(rust.checkOnTheFly, d.rust.checkOnTheFly),
       checkCommand: oneOf(rust.checkCommand, ["check", "clippy"] as const, d.rust.checkCommand),
       rustfmtArgs: typeof rust.rustfmtArgs === "string" ? rust.rustfmtArgs : d.rust.rustfmtArgs,
     },
@@ -616,6 +642,7 @@ export function validateLanguages(raw: unknown): LanguagesValid {
         userSettings: text(maven.userSettings, d.java.maven.userSettings),
         toolchains: text(maven.toolchains, d.java.maven.toolchains),
         localRepository: text(maven.localRepository, d.java.maven.localRepository),
+        autoDiscover: bool(maven.autoDiscover, d.java.maven.autoDiscover),
         unlinkedProjects: folders(maven.unlinkedProjects),
         linkedProjects: folders(maven.linkedProjects),
         daemon: bool(maven.daemon, d.java.maven.daemon),
@@ -742,13 +769,16 @@ function validateFacetsList(raw: unknown): FacetConfigValid[] {
   const out: FacetConfigValid[] = [];
   for (const item of raw) {
     const f = obj(item);
-    const kind = oneOf(f.kind, ["web", "spring", "jpa"] as const, "web");
+    const kind = oneOf(f.kind, FACET_KINDS, "web");
     const module = normalizeFolder(text(f.module, ".")) || ".";
     out.push({
       kind,
       module,
       descriptor: text(f.descriptor, ""),
       webRoot: text(f.webRoot, ""),
+      ...(typeof f.descriptorVersion === "string" && f.descriptorVersion
+        ? { descriptorVersion: oneOf(f.descriptorVersion, WEB_DESCRIPTOR_VERSIONS, "6.1") }
+        : {}),
     });
   }
   return out;

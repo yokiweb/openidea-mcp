@@ -578,7 +578,7 @@ pub fn configure_gradle_runtime(cfg: &mut LanguageServerConfig, root: &Path, bui
         .iter()
         .any(|f| build_dir.join(f).is_file());
     let env = if gradle_build {
-        let command = gradle_command(root, build_dir, s);
+        let command = jdtls_gradle_command(root, build_dir, s);
         let command = command.to_string_lossy();
         let mut env = gradle_build_env(root, build_dir, &command, s, None);
         // No Project JDK and no Java version the build declares: jdtls would import on its own
@@ -603,6 +603,20 @@ pub fn configure_gradle_runtime(cfg: &mut LanguageServerConfig, root: &Path, bui
         return;
     }
     merge(cfg.settings.get_or_insert_with(|| json!({})), json!({"java": {"import": {"gradle": gradle}}}));
+}
+
+/// The Gradle jdtls's import runs, to choose the JDK for: with the wrapper on, Buildship runs the
+/// distribution `gradle-wrapper.properties` names even when the `gradlew` scripts are missing, while
+/// the IDE's own runs then fall back to another Gradle ([`gradle_command`]). A JDK chosen for that
+/// one (Java 17+ for Gradle 9) fails an older wrapper Gradle's import, which then drops dependencies
+/// without an error.
+fn jdtls_gradle_command(root: &Path, build_dir: &Path, s: &Settings) -> PathBuf {
+    let local = s.languages.java.gradle.distribution == ide_core::settings::GradleDistribution::Local
+        && setting_path(root, &s.languages.java.gradle.home).is_some();
+    if !local && build_dir.join("gradle/wrapper/gradle-wrapper.properties").is_file() {
+        return build_dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    }
+    gradle_command(root, build_dir, s)
 }
 
 /// Gradle's Eclipse model, which jdtls imports the build through, leaves out project dependencies
@@ -932,6 +946,7 @@ pub fn configure_maven_import(
     excluded_poms: &[PathBuf],
     excluded_folders: &[String],
     build_files: Option<&[String]>,
+    auto_discover: bool,
 ) {
     if cfg.name != "jdtls" {
         return;
@@ -972,6 +987,16 @@ pub fn configure_maven_import(
     if let Some(files) = build_files {
         merge_init_options(cfg, json!({"projectConfigurations": files}));
     }
+    let explicit_poms = build_files
+        .unwrap_or_default()
+        .iter()
+        .filter(|uri| uri.rsplit('/').next().is_some_and(|file| file.eq_ignore_ascii_case("pom.xml")));
+    if !auto_discover {
+        let enabled = explicit_poms.clone().next().is_some();
+        let imports = json!({"java": {"import": {"maven": {"enabled": enabled}}}});
+        merge_init_options(cfg, json!({"settings": imports}));
+        merge(cfg.settings.get_or_insert_with(|| json!({})), imports);
+    }
     if !excluded_poms.is_empty() || !excluded_folders.is_empty() {
         merge_init_options(cfg, json!({"settings": {"java": {"import": {"exclusions": exclusions}}}}));
         if let Some(settings) = &mut cfg.settings {
@@ -980,6 +1005,8 @@ pub fn configure_maven_import(
                 json!({"java": {"import": {"exclusions": exclusions}}, "settings": {"java": {"import": {"exclusions": exclusions}}}}),
             );
         }
+    }
+    if !auto_discover || !excluded_poms.is_empty() || !excluded_folders.is_empty() {
         // A fresh workspace cannot retain Maven projects imported before unlinking.
         if let Some(index) = cfg.args.iter().position(|arg| arg == "-data")
             && let Some(workspace) = cfg.args.get_mut(index + 1)
@@ -990,7 +1017,8 @@ pub fn configure_maven_import(
                 // folders keep the workspace their unlinked POMs already had.
                 excluded_folders.iter().map(|f| format!("folder:{f}").into()),
             );
-            for path in excluded {
+            let explicit = std::iter::once("explicit".into()).chain(explicit_poms.map(|uri| uri.as_str().into()));
+            for path in excluded.chain(explicit.filter(|_| !auto_discover)) {
                 for byte in path.bytes().chain([0]) {
                     hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
                 }
@@ -3101,6 +3129,29 @@ mod maven_linkage_tests {
     }
 
     #[test]
+    fn gradle_import_chooses_the_jdk_for_the_wrapper_gradle_even_without_the_gradlew_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("build.gradle"), "plugins { id 'java' }").unwrap();
+        std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            root.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-7.5.1-bin.zip\n",
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        let command = jdtls_gradle_command(root, root, &settings);
+        assert_eq!(gradle_distribution_version(root, &command.to_string_lossy()), Some((7, 5)));
+        // The IDE's own runs have no script to run: they fall back to another Gradle.
+        assert_ne!(gradle_command(root, root, &settings), command);
+
+        // A local distribution is what jdtls runs then.
+        settings.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Local;
+        settings.languages.java.gradle.home = "/opt/gradle-8.5".into();
+        assert_eq!(jdtls_gradle_command(root, root, &settings), gradle_command(root, root, &settings));
+    }
+
+    #[test]
     fn explicit_gradle_links_scope_jdt_import_and_unlink_all_disables_gradle() {
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
@@ -3120,6 +3171,27 @@ mod maven_linkage_tests {
     }
 
     #[test]
+    fn manual_maven_import_isolates_the_workspace_and_disables_the_importer_without_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let configure = |files: &[String], enabled: bool| {
+            let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+            cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
+            configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(files), false);
+            let options = serde_json::to_value(&cfg.initialization_options).unwrap();
+            assert_eq!(options["projectConfigurations"], json!(files));
+            assert_eq!(options.pointer("/settings/java/import/maven/enabled"), Some(&json!(enabled)));
+            assert_eq!(cfg.settings.unwrap().pointer("/java/import/maven/enabled"), Some(&json!(enabled)));
+            assert!(cfg.args[1].starts_with("/cache/jdtls-maven-"));
+            cfg.args.pop().unwrap()
+        };
+        let empty = configure(&[], false);
+        assert_eq!(empty, configure(&["file:///p/build.gradle".into()], false));
+        let app = configure(&["file:///p/app/pom.xml".into()], true);
+        assert_ne!(app, empty);
+        assert_ne!(app, configure(&["file:///p/tool/pom.xml".into()], true));
+    }
+
+    #[test]
     fn import_excludes_unlinked_modules_and_changes_persistent_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("a/child")).unwrap();
@@ -3129,7 +3201,7 @@ mod maven_linkage_tests {
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
         merge_init_options(&mut cfg, json!({"settings":{"java":{"import":{"exclusions":["**/custom"]}}}}));
-        configure_maven_import(&mut cfg, tmp.path(), &["a/child/pom.xml".into(), "a/pom.xml".into()], &[], None);
+        configure_maven_import(&mut cfg, tmp.path(), &["a/child/pom.xml".into(), "a/pom.xml".into()], &[], None, true);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         let exclusions = options.pointer("/settings/java/import/exclusions").unwrap().as_array().unwrap();
         assert!(exclusions.contains(&json!("**/custom")));
@@ -3146,7 +3218,7 @@ mod maven_linkage_tests {
         let workspace = |excluded: &[String]| {
             let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
             cfg.args = vec!["-data".into(), "/cache/jdtls".into()];
-            configure_maven_import(&mut cfg, tmp.path(), &[], excluded, None);
+            configure_maven_import(&mut cfg, tmp.path(), &[], excluded, None, true);
             (serde_json::to_value(cfg.initialization_options).unwrap(), cfg.args[1].clone())
         };
         let (options, data) = workspace(&[".worktrees".into(), "out/[old]".into()]);
@@ -3168,15 +3240,15 @@ mod maven_linkage_tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
         let files = ["file:///p/r/x/pom.xml".to_owned(), "file:///p/build.gradle".to_owned()];
-        configure_maven_import(&mut cfg, tmp.path(), &["r/y/pom.xml".into()], &[], Some(&files));
+        configure_maven_import(&mut cfg, tmp.path(), &["r/y/pom.xml".into()], &[], Some(&files), true);
         let options = serde_json::to_value(cfg.initialization_options).unwrap();
         assert_eq!(options["projectConfigurations"], json!(files));
         // Nothing unlinked, but a linked POM the folder scan can't reach: still listed.
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
-        configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(&files));
+        configure_maven_import(&mut cfg, tmp.path(), &[], &[], Some(&files), true);
         assert_eq!(serde_json::to_value(cfg.initialization_options).unwrap()["projectConfigurations"], json!(files));
         let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
-        configure_maven_import(&mut cfg, tmp.path(), &[], &[], None);
+        configure_maven_import(&mut cfg, tmp.path(), &[], &[], None, true);
         assert!(serde_json::to_value(cfg.initialization_options).unwrap().get("projectConfigurations").is_none());
     }
 

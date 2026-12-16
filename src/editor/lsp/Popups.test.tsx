@@ -6,6 +6,7 @@ import { useI18n } from "@/platform/i18n";
 import { installKeyboardDispatcher, useKeymap } from "@/platform/keymap";
 import * as openUrl from "@/platform/openUrl";
 import { usePlatform } from "@/platform/platformInfo";
+import "./semantic/kotlin";
 
 const openFile = vi.fn(async () => undefined);
 const show = vi.fn();
@@ -240,6 +241,30 @@ describe("documentation", () => {
 
   it("asks about the declared name when a link points at the start of a declaration", () => {
     expect(hoverCandidates("export class Foo extends Bar {", 0)).toEqual([0, 13, 25]);
+  });
+
+  it("lays out a long Kotlin data class one property per line, leaving KDoc examples alone", async () => {
+    const fields = [
+      "val region: String",
+      "val tags: Map<String, List<Pair<Int, String>>> = ...",
+      'val service: String? = "door, to door"',
+      "val onChange: (Int, String) -> Unit = ...",
+    ];
+    const signature = `data class DeliveryOptions(${fields.join(", ")})`;
+    const fence = ["```kotlin", signature, "```"].join("\n");
+    const markup = { kind: "markdown" as const, value: [fence, "Example", fence].join("\n\n") };
+    openPopup({
+      kind: "doc",
+      anchor: { x: 0, y: 0 },
+      entries: [{ markup, language: "kotlin" }],
+      index: 0,
+      themeClasses: "",
+    });
+    render(<LspPopups />);
+    await vi.waitFor(() => expect(document.querySelectorAll("[data-lsp-doc] pre code")).toHaveLength(2));
+    const [declaration, example] = document.querySelectorAll("[data-lsp-doc] pre code");
+    expect(declaration!.textContent).toBe(`data class DeliveryOptions(\n    ${fields.join(",\n    ")}\n)`);
+    expect(example!.textContent).toBe(signature);
   });
 
   it("walks the popup history with ← / → and opens the source with F4", async () => {
@@ -658,20 +683,27 @@ describe("reformat dialog", () => {
       kind: "reformat",
       title: "Reformat File",
       hasSelection: false,
+      hasVcsChanges: false,
       canOptimizeImports: true,
       canRearrange: false,
-      initial: { selectionOnly: false, optimizeImports: false, rearrange: false },
+      initial: { selectionOnly: false, changedTextOnly: false, optimizeImports: false, rearrange: false },
       onRun,
     });
     render(<LspPopups />);
     const scope = within(screen.getByRole("group", { name: "Scope" }));
+    expect(scope.getByRole("radio", { name: "Only VCS changed text" })).toBeDisabled();
     expect(scope.getByRole("radio", { name: "Selected text" })).toBeDisabled();
     expect(scope.getByRole("radio", { name: "Whole file" })).toBeChecked();
     const options = within(screen.getByRole("group", { name: "Options" }));
     expect(options.getByRole("checkbox", { name: "Optimize imports" })).not.toBeChecked();
     expect(options.getByRole("checkbox", { name: "Rearrange entries" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
-    expect(onRun).toHaveBeenCalledWith({ selectionOnly: false, optimizeImports: false, rearrange: false });
+    expect(onRun).toHaveBeenCalledWith({
+      selectionOnly: false,
+      changedTextOnly: false,
+      optimizeImports: false,
+      rearrange: false,
+    });
   });
 
   it("rearranges entries of a whole file only", () => {
@@ -680,9 +712,10 @@ describe("reformat dialog", () => {
       kind: "reformat",
       title: "Reformat File",
       hasSelection: true,
+      hasVcsChanges: true,
       canOptimizeImports: true,
       canRearrange: true,
-      initial: { selectionOnly: true, optimizeImports: false, rearrange: true },
+      initial: { selectionOnly: true, changedTextOnly: false, optimizeImports: false, rearrange: true },
       onRun,
     });
     render(<LspPopups />);
@@ -695,6 +728,35 @@ describe("reformat dialog", () => {
     expect(rearrange).toBeEnabled();
     expect(rearrange).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
-    expect(onRun).toHaveBeenCalledWith({ selectionOnly: false, optimizeImports: false, rearrange: true });
+    expect(onRun).toHaveBeenCalledWith({
+      selectionOnly: false,
+      changedTextOnly: false,
+      optimizeImports: false,
+      rearrange: true,
+    });
+  });
+
+  it("reformats only the VCS changed text when the file has uncommitted changes, as last chosen", () => {
+    const onRun = vi.fn();
+    openPopup({
+      kind: "reformat",
+      title: "Reformat File",
+      hasSelection: false,
+      hasVcsChanges: true,
+      canOptimizeImports: true,
+      canRearrange: true,
+      initial: { selectionOnly: true, changedTextOnly: true, optimizeImports: false, rearrange: true },
+      onRun,
+    });
+    render(<LspPopups />);
+    expect(screen.getByRole("radio", { name: "Only VCS changed text" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Rearrange entries" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    expect(onRun).toHaveBeenCalledWith({
+      selectionOnly: false,
+      changedTextOnly: true,
+      optimizeImports: false,
+      rearrange: true,
+    });
   });
 });

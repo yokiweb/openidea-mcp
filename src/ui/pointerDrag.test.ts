@@ -22,6 +22,21 @@ describe("startPointerDrag with a reordered macOS tap", () => {
     return { onStart, onEnd };
   };
 
+  it("leaves a finger moving across a phone row to scrolling and navigation", () => {
+    const source = document.body.appendChild(document.createElement("div"));
+    source.dataset.mobileShell = "";
+    const onStart = vi.fn();
+    startPointerDrag(
+      { button: 0, clientX: 0, clientY: 0, altKey: false, pointerType: "touch" },
+      source,
+      { type: "t", payload: "" },
+      { onStart },
+    );
+    fire("pointermove", 1, 40, 0);
+    fire("pointerup", 0, 40, 0);
+    expect(onStart).not.toHaveBeenCalled();
+  });
+
   it("never starts a drag from moves with no button held", () => {
     const { onStart, onEnd } = start();
     fire("pointermove", 0, 40, 0);
@@ -94,6 +109,26 @@ describe("startPointerDrag with a reordered macOS tap", () => {
 
     expect(onStart).toHaveBeenCalledOnce();
     expect(window.getSelection()?.rangeCount).toBe(0);
+  });
+
+  it("hands off to onLeaveWindow and cleans up the ghost when dragged outside the viewport", () => {
+    const source = document.body.appendChild(document.createElement("div"));
+    const onLeaveWindow = vi.fn(() => true);
+    const onEnd = vi.fn();
+    startPointerDrag(
+      { button: 0, clientX: 10, clientY: 10, altKey: false },
+      source,
+      { type: "t", payload: "" },
+      { onLeaveWindow, onEnd },
+    );
+    fire("pointermove", 1, 40, 10);
+    expect(document.querySelector("[aria-hidden]")).not.toBeNull();
+    fire("pointermove", 1, window.innerWidth + 10, 10);
+    expect(onLeaveWindow).toHaveBeenCalledOnce();
+    expect(onEnd).toHaveBeenCalledWith(true);
+    expect(document.querySelector("[aria-hidden]")).toBeNull();
+    fire("pointerup", 0, window.innerWidth + 10, 10);
+    expect(onEnd).toHaveBeenCalledOnce();
   });
 });
 

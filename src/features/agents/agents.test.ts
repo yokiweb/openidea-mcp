@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AgentConfigOption, AgentEntry, AgentStatus, AgentTask } from "@/bindings";
+import type { AgentConfigOption, AgentEntry, AgentProvider, AgentStatus, AgentTask } from "@/bindings";
 import {
   applyCompletion,
   approvalDefaults,
@@ -45,6 +45,7 @@ import {
 import {
   age,
   appendEntry,
+  appendEntryInPlace,
   branchLabel,
   entriesKey,
   findSubagent,
@@ -483,6 +484,14 @@ describe("agent composer", () => {
     });
   });
 
+  it("does not apply the global bypass default to task-only client approvals", () => {
+    const clientApproval = {
+      ...option("openidea.approval", ["ask", "bypass"], "ask"),
+      category: "approval",
+    };
+    expect(approvalDefaults([clientApproval], "bypass")).toEqual({});
+  });
+
   it("picks the main settings and cycles the mode", () => {
     const config = [option("fast", ["on"], null), option("mode", ["ask", "code"], "code"), option("model", ["m"], "m")];
     expect(mainOptions(config).map((o) => o.id)).toEqual(["model", "mode", "fast"]);
@@ -536,6 +545,26 @@ describe("agent composer", () => {
       name: "a.png",
     });
     expect(imageFromDataUrl("data:text/plain;base64,AAA")).toBeNull();
+  });
+
+  it("renders an ACP boolean config option as a two-state setting", () => {
+    // What `config::parse_options` makes of a `type: "boolean"` option.
+    const thinking: AgentConfigOption = {
+      id: "show_thinking",
+      name: "Show thinking",
+      description: null,
+      category: "model_config",
+      current: "true",
+      defaultValue: "false",
+      values: [
+        { value: "false", name: "Off", description: null },
+        { value: "true", name: "On", description: null },
+      ],
+      via: "option",
+    };
+    // `model_config` puts it in the composer's settings popup, next to `fast` and `context`.
+    expect(modelConfigOptions([thinking]).map((o) => o.id)).toEqual(["show_thinking"]);
+    expect(nextValue(thinking)).toBe("false");
   });
 });
 
@@ -683,6 +712,19 @@ describe("agents model", () => {
     expect(appendEntry([u, a], 2, 0, "x")).toBeNull();
   });
 
+  it("grows streamed text in place, keeping the conversation's identity", () => {
+    const u: AgentEntry = { type: "user", text: "q", attachments: [] };
+    const entries: AgentEntry[] = [u, { type: "agent", text: "He" }];
+    expect(appendEntryInPlace(entries, 1, 2, "llo")).toBe(true);
+    expect(entries).toEqual([u, { type: "agent", text: "Hello" }]);
+    // Already holds the text: nothing to write, no revision needed.
+    expect(appendEntryInPlace(entries, 1, 2, "llo")).toBe(false);
+    // Can't take it: the caller reloads the conversation.
+    expect(appendEntryInPlace(entries, 1, 6, "!")).toBeNull();
+    expect(appendEntryInPlace(entries, 2, 0, "x")).toBeNull();
+    expect(entries).toHaveLength(2);
+  });
+
   it("finds subagent cards and keys their conversations apart", () => {
     const card: SubagentEntry = {
       type: "subagent",
@@ -786,6 +828,25 @@ describe("typed path references", () => {
 });
 
 describe("new task defaults", () => {
+  it("lets only the draft opt in to task-only approvals", async () => {
+    const { draftConfig } = await import("./store");
+    const { defaultOptions } = await import("./AgentList");
+    const approval = {
+      id: "openidea.approval",
+      name: "Approvals",
+      category: "approval",
+      current: "ask",
+      values: [{ value: "ask" }, { value: "bypass" }],
+    } as AgentConfigOption;
+    const provider = { id: "triage-acp", config: [approval] } as AgentProvider;
+    const defaults = { [approval.id]: "bypass" };
+    expect(defaultOptions(provider, defaults)).toEqual([]);
+    expect(draftConfig(provider, [], defaults, "bypass")[0]?.current).toBe("ask");
+    expect(draftConfig(provider, [{ id: approval.id, value: "bypass" }], defaults, "bypass")[0]?.current).toBe(
+      "bypass",
+    );
+  });
+
   it("start a draft with the agent's defaults until the draft picks", async () => {
     const { draftConfig } = await import("./store");
     const option = (id: string, current: string, values: string[]) =>

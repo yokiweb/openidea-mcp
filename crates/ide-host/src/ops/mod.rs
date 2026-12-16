@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod assembly;
 pub mod bdd;
 pub mod build;
 pub mod bytes;
@@ -51,6 +52,7 @@ pub mod syntax;
 pub mod term;
 pub mod thread_dump;
 pub mod tools;
+pub mod unity;
 pub mod vcs;
 pub mod web;
 pub mod xcode_bsp;
@@ -90,6 +92,7 @@ impl<T> Clone for Channel<T> {
 ide_command::domains!(
     agent: crate::ops::agent,
     analysis: crate::ops::analysis,
+    assembly: crate::ops::assembly,
     build: crate::ops::build,
     bytes: crate::ops::bytes,
     coverage: crate::ops::coverage,
@@ -142,6 +145,7 @@ ide_command::domains!(
     term: crate::ops::term,
     thread_dump: crate::ops::thread_dump,
     tools: crate::ops::tools,
+    unity: crate::ops::unity,
     vcs: crate::ops::vcs,
     vcs_commands: crate::ops::vcs::commands,
     web: crate::ops::web,

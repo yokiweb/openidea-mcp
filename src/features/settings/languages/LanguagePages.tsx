@@ -336,6 +336,7 @@ export function RubyPage() {
 export function RustPage() {
   const [toolchain] = useSetting<string>("languages.rust.toolchain");
   const [checkOnSave, setCheckOnSave] = useSetting<boolean>("languages.rust.checkOnSave");
+  const [checkOnTheFly, setCheckOnTheFly] = useSetting<boolean>("languages.rust.checkOnTheFly");
   const [checkCommand, setCheckCommand] = useSetting<string>("languages.rust.checkCommand");
   const [rustfmtArgs, setRustfmtArgs] = useSetting<string>("languages.rust.rustfmtArgs");
   const { list } = useDetected("rust");
@@ -380,6 +381,13 @@ export function RustPage() {
           checked={checkOnSave}
           onChange={setCheckOnSave}
           hint="rust-analyzer runs the tool after each save and reports its diagnostics."
+        />
+        <Toggle
+          label="Run external linter on the fly"
+          checked={checkOnSave && checkOnTheFly}
+          disabled={!checkOnSave}
+          onChange={setCheckOnTheFly}
+          hint="Saves the files a moment after you stop typing in a Rust file, so the tool checks the code as you edit it."
         />
       </Section>
       <Section title="Rustfmt" stackFields>
@@ -611,6 +619,8 @@ export function GradlePage() {
 }
 
 export function MavenPage() {
+  const { scope } = usePageContext();
+  const [autoDiscover, setAutoDiscover] = useSetting<boolean>("languages.java.maven.autoDiscover");
   const [delegateBuild, setDelegateBuild] = useSetting<boolean>("languages.java.maven.delegateBuild");
   const [runTestsUsing, setRunTestsUsing] = useSetting<string>("languages.java.maven.runTestsUsing");
   const [daemon, setDaemon] = useSetting<boolean>("languages.java.maven.daemon");
@@ -669,6 +679,14 @@ export function MavenPage() {
         />
       </Section>
       <Section title="Importing" stackFields>
+        {scope === "project" && (
+          <Toggle
+            label="Discover Maven projects automatically"
+            checked={autoDiscover}
+            onChange={setAutoDiscover}
+            hint="When off, Maven loads only projects you add and their modules."
+          />
+        )}
         <Toggle
           label="Automatically download sources"
           checked={downloadSources}
@@ -890,6 +908,25 @@ export function FlutterPage() {
         </Row>
       </Section>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Unity
+
+export function UnityPage() {
+  const [refreshOnSave, setRefreshOnSave] = useSetting<boolean>("languages.unity.refreshOnSave");
+  return (
+    <FormGroup>
+      <Section>
+        <Toggle
+          label="Refresh Unity assets after saving a file"
+          checked={refreshOnSave}
+          onChange={setRefreshOnSave}
+          hint="The connected Unity Editor imports changes under Assets and Packages and compiles, unless Auto Refresh is off in its preferences."
+        />
+      </Section>
+    </FormGroup>
   );
 }
 

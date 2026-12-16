@@ -193,6 +193,37 @@ async fn manager(tmp: &tempfile::TempDir) -> Option<DbManager> {
     Some(db)
 }
 
+#[tokio::test]
+async fn table_sizes_report_postgres_data_and_indexes() -> IdeResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let Some(db) = manager(&tmp).await else { return Ok(()) };
+    let schema = format!("oi_sizes_{}'pg", uuid::Uuid::new_v4().simple());
+    let qualified = format!("\"{schema}\"");
+    let c = CancellationToken::new();
+    assert!(db.connected_table_sizes("p", &schema).await.is_err());
+    for sql in [
+        format!("CREATE SCHEMA {qualified}"),
+        format!("CREATE TABLE {qualified}.orders (id integer PRIMARY KEY, note text)"),
+        format!("INSERT INTO {qualified}.orders SELECT i, repeat('note', 64) FROM generate_series(1, 100) AS i"),
+        format!("CREATE INDEX ON {qualified}.orders (note)"),
+        format!("CREATE VIEW {qualified}.orders_view AS SELECT * FROM {qualified}.orders"),
+        format!("CREATE TABLE {qualified}.partitioned (id integer) PARTITION BY RANGE (id)"),
+    ] {
+        db.execute("p", &sql, 1, &c).await?;
+    }
+    let sizes = db.connected_table_sizes("p", &schema).await?;
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    let size = &sizes[0];
+    assert_eq!(size.name, "orders");
+    assert!(size.data_bytes > 0 && size.index_bytes > 0);
+    assert_eq!(size.total_bytes, size.data_bytes + size.index_bytes);
+    let relation = format!("{qualified}.orders").replace('\'', "''");
+    let expected = db.execute("p", &format!("SELECT pg_total_relation_size('{relation}')"), 1, &c).await?;
+    assert_eq!(expected.rows[0][0].as_deref(), Some(size.total_bytes.to_string().as_str()));
+    db.execute("p", &format!("DROP SCHEMA {qualified} CASCADE"), 1, &c).await?;
+    Ok(())
+}
+
 async fn create_schemas(db: &DbManager) {
     let c = CancellationToken::new();
     for (schema, tag) in [("oi_a", "from a"), ("oi_b", "from b")] {
@@ -231,6 +262,29 @@ async fn postgres_read_only_is_checked_before_and_after_startup_sql() -> IdeResu
     assert!(err.message.contains("writable transaction"), "{}", err.message);
     source.options.startup_script = "BEGIN READ ONLY".into();
     Pool::connect(&source, Some(&password), None).await?.close().await;
+    Ok(())
+}
+
+/// sqlx's startup packet carries `TimeZone=UTC`, which the server applies after the `options`
+/// parameter: the configured time zone must hold anyway, read-only or not (#8792).
+#[tokio::test]
+async fn the_configured_time_zone_holds_on_every_connection() -> IdeResult<()> {
+    use ide_db::{DbProperty, Pool};
+    let Some((host, port, user, password)) = server() else { return Ok(()) };
+    let mut source = DataSource { driver: DbDriver::Postgres, host, port: Some(port), user, ..Default::default() };
+    source.options.time_zone = "Asia/Shanghai".into();
+    for read_only in [false, true] {
+        source.read_only = read_only;
+        let pool = Pool::connect(&source, Some(&password), None).await?;
+        assert_eq!(pool.rows("SHOW TimeZone", 1).await?, [[Some("Asia/Shanghai".into())]]);
+        let offset = pool.rows("SELECT to_char(TIMESTAMPTZ '2026-01-01 00:00:00+00', 'HH24 TZH')", 1).await?;
+        assert_eq!(offset, [[Some("08 +08".into())]]);
+        pool.close().await;
+    }
+    source.properties.push(DbProperty { name: "TimeZone".into(), value: "Europe/Paris".into() });
+    let pool = Pool::connect(&source, Some(&password), None).await?;
+    assert_eq!(pool.rows("SHOW TimeZone", 1).await?, [[Some("Europe/Paris".into())]]);
+    pool.close().await;
     Ok(())
 }
 

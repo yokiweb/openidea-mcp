@@ -85,6 +85,9 @@ fn exact_file_names_keep_all_source_candidates() {
     assert!(candidates.iter().all(|path| path.file_name().unwrap() == "Orders.kt"));
     assert_eq!(candidates, idx.files_named("Orders.kt"));
     assert!(idx.files_named("Missing.kt").is_empty());
+    assert!(idx.source_candidates("Orders.kt", 65).is_none());
+    assert_eq!(idx.source_candidates("Orders.kt", 66).unwrap().len(), 66);
+    assert_eq!(idx.source_candidates("Missing.kt", 0), Some(Vec::new()));
 }
 
 fn symbols(idx: &ProjectIndex, q: &str, filter: SymbolFilter) -> Vec<String> {
@@ -104,6 +107,52 @@ fn sample() -> Fixture {
         ("target/debug/gen.rs", "fn generated() {}\n"),
         ("data.json", "{\"a\": 1}\n"),
     ])
+}
+
+#[test]
+fn paused_scan_resumes_or_closes_and_ignores_stale_requests() {
+    for close in [false, true] {
+        let fx = Fixture::new(&[("main.rs", "fn main() {}")]);
+        let (started, scan) = std::sync::mpsc::sync_channel(1);
+        let (release, gate) = std::sync::mpsc::sync_channel(1);
+        let gate = Mutex::new(Some(gate));
+        let sink: SharedSink = Arc::new(move |event| {
+            if let IdeEvent::IndexState { scan: Some(scan), .. } = event {
+                let first = gate.lock().take();
+                if let Some(gate) = first {
+                    started.send(scan.id).unwrap();
+                    gate.recv_timeout(WAIT).unwrap();
+                }
+            }
+        });
+        let index = ProjectIndex::open(
+            &fx.root,
+            &fx.cache,
+            Vec::new(),
+            Vec::new(),
+            Arc::new(LanguageRegistry::load(None).unwrap()),
+            Arc::new(Syntax::new()),
+            sink,
+        )
+        .unwrap();
+        let id = scan.recv_timeout(WAIT).unwrap();
+        index.set_scan_paused(id, true);
+        release.send(()).unwrap();
+        index.set_scan_paused(ide_core::TaskId::next(), false);
+        assert!(index.status().scan.unwrap().paused);
+        assert!(!index.wait_idle(Duration::from_millis(50)));
+        assert_eq!(index.status().files, 0);
+        if close {
+            drop(index);
+        } else {
+            let changed = fx.write("later.rs", "fn later() {}");
+            index.update(&[changed], &[]);
+            index.set_scan_paused(id, false);
+            assert!(index.wait_idle(WAIT));
+            assert_eq!(index.status().files, 2);
+            assert!(index.status().scan.is_none());
+        }
+    }
 }
 
 #[test]
@@ -186,7 +235,8 @@ fn file_ranking_is_idea_like() {
     let m = &idx.find_files("main", 1)[0];
     assert_eq!(m.indices, vec![4, 5, 6, 7]);
     let m = &idx.find_files("ui/btn", 1)[0];
-    let shown: String = m.indices.iter().map(|&i| m.rel_path.chars().nth(i as usize).unwrap()).collect();
+    let units: Vec<u16> = m.rel_path.encode_utf16().collect();
+    let shown = String::from_utf16_lossy(&m.indices.iter().map(|&i| units[i as usize]).collect::<Vec<_>>());
     assert_eq!(shown.to_lowercase(), "uibtn");
 }
 
@@ -269,6 +319,10 @@ fn symbol_ranking_is_idea_like() {
     // Indices into the name.
     let m = &idx.find_symbols("OCo", SymbolFilter::Types, 1)[0];
     assert_eq!(m.indices, vec![0, 5, 6]);
+    // UTF-16 units, as the UI slices the name: the astral char takes two.
+    let f = Fixture::new(&[("src/app.js", "function 𠮷Order() {}\n")]);
+    let m = &f.open().find_symbols("Order", SymbolFilter::All, 1)[0];
+    assert_eq!((m.name.as_str(), &m.indices[..]), ("𠮷Order", &[2, 3, 4, 5, 6][..]));
     assert!(idx.find_symbols("", SymbolFilter::All, 5).is_empty());
 }
 
@@ -758,6 +812,22 @@ fn symbols_named_any_answers_every_name_inside_the_root_in_one_walk() {
 }
 
 #[test]
+fn symbols_named_any_resolves_directory_case_aliases() {
+    let fixture = Fixture::new(&[("app/a.rs", "struct Config;\n")]);
+    let alias = fixture.root.join("APP");
+    let expected = if alias.is_dir() {
+        "app/a.rs"
+    } else {
+        std::fs::create_dir(&alias).unwrap();
+        std::fs::write(alias.join("b.rs"), "struct Config;\n").unwrap();
+        "APP/b.rs"
+    };
+    let idx = fixture.open();
+    let found = idx.symbols_named_any(&["Config".to_string()], &alias, 2);
+    assert_eq!(found.into_iter().map(|m| m.rel_path).collect::<Vec<_>>(), vec![expected]);
+}
+
+#[test]
 fn inheritance_reports_python_classes_and_their_bases() {
     let f = Fixture::new(&[(
         "app.py",
@@ -928,6 +998,84 @@ fn plugin_inventory_respects_excludes_and_ignores_and_symbols_require_matching_t
     let symbols = index.symbols_for_text(&path, java).unwrap();
     assert!(symbols.iter().any(|s| s.name == "find"));
     assert!(index.symbols_for_text(&path, &java.replace("find", "renamed")).is_none());
+}
+
+#[test]
+fn files_matching_until_uses_hot_files_skips_ignored_and_stops_on_lock_waits() {
+    let f = Fixture::new(&[
+        ("charts/app/Chart.yaml", "name: app\n"),
+        ("charts/app/values.yaml", "replicas: 1\n"),
+        ("ignored/Chart.yaml", "name: ignored\n"),
+        (".git/HEAD", "ref: refs/heads/main\n"),
+    ]);
+    f.write(".gitignore", "ignored/\n");
+    let idx = f.open();
+
+    // Exact basename pre-filter matches non-ignored files at root and below a subdirectory.
+    let root_charts = match idx.files_matching_until(&f.root, |n| n == "Chart.yaml", |_| true, 10, &|| false) {
+        FilesMatch::Found(paths) => paths,
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert_eq!(root_charts, vec![f.root.join("charts/app/Chart.yaml")]);
+
+    let sub_yaml = match idx.files_matching_until(
+        &f.root.join("charts/app"),
+        |n| n.ends_with(".yaml"),
+        |rel| rel.components().count() == 1,
+        10,
+        &|| false,
+    ) {
+        FilesMatch::Found(mut paths) => {
+            paths.sort();
+            paths
+        }
+        other => panic!("expected Found, got {other:?}"),
+    };
+    assert_eq!(sub_yaml, vec![f.root.join("charts/app/Chart.yaml"), f.root.join("charts/app/values.yaml")]);
+
+    // Unignoring refreshes `FileRow.ignored` in place so the previously ignored file appears.
+    f.write(".gitignore", "");
+    idx.update(&[f.root.join("ignored/Chart.yaml")], &[]);
+    assert!(idx.wait_idle(WAIT));
+    let mut all_charts =
+        idx.files_matching(&f.root, |rel| rel.file_name() == Some(OsStr::new("Chart.yaml")), 10).unwrap();
+    all_charts.sort();
+    assert_eq!(all_charts, vec![f.root.join("charts/app/Chart.yaml"), f.root.join("ignored/Chart.yaml")]);
+
+    // Cooperative interruption stops immediately both during scan and while blocked on a write lock.
+    assert_eq!(idx.files_matching_until(&f.root, |_| true, |_| true, 10, &|| true), FilesMatch::Interrupted);
+    let _write_guard = idx.shared.data.write();
+    let deadline = std::time::Instant::now() + Duration::from_millis(10);
+    assert_eq!(
+        idx.files_matching_until(&f.root, |_| true, |_| true, 10, &|| std::time::Instant::now() >= deadline),
+        FilesMatch::Interrupted
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn files_matching_uses_original_bytes_for_non_utf8_paths() {
+    use crate::data::{FileEntry, FileRecord};
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new(&[("src/bad-�.rs", "")]);
+    let idx = f.open();
+    let rel = Path::new(OsStr::from_bytes(b"src/bad-\xff.rs"));
+    let invalid = f.root.join(rel);
+    // Insert directly so the case runs even on filesystems that reject this filename.
+    let (entry, symbols) = FileEntry::new(invalid.clone(), filter::rel_string(rel), FileRecord::default());
+    idx.shared.data.write().insert(entry, symbols);
+
+    for (glob, expected) in [("bad-?.rs", invalid), ("bad-�.rs", f.root.join("src/bad-�.rs"))] {
+        let matcher = globset::Glob::new(glob).unwrap().compile_matcher();
+        let dir = f.root.join("src");
+        assert_eq!(
+            idx.files_matching_until(&dir, |name| matcher.is_match(name), |rel| matcher.is_match(rel), 10, &|| false),
+            FilesMatch::Found(vec![expected.clone()]),
+            "hot scan for {glob}"
+        );
+        assert_eq!(idx.files_matching(&dir, |rel| matcher.is_match(rel), 10), Some(vec![expected]));
+    }
 }
 
 #[test]
@@ -1372,4 +1520,42 @@ fn reconciling_a_root_change_lists_only_that_folder() {
     assert!(files(&idx, "maintenance").is_empty(), "a vanished folder's files are dropped");
     assert!(files(&idx, "main.rs").contains(&"src/main.rs".to_owned()), "other folders keep their files");
     assert!(files(&idx, "Unreported").is_empty(), "known subfolders are not re-walked");
+}
+
+#[test]
+fn narrowing_excludes_via_set_scope_prunes_without_full_rescan() {
+    let fx = sample();
+    fx.write("build/gen.rs", "pub fn generated_artifact() {}\n");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink: SharedSink = {
+        let events = events.clone();
+        Arc::new(move |e: IdeEvent| events.lock().push(e))
+    };
+    let idx = fx.open_with(sink);
+    assert!(files(&idx, "gen.rs").contains(&"build/gen.rs".to_owned()));
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).contains(&"generated_artifact".to_owned()));
+
+    // Write a file behind the watcher's back: a full walk would discover it, pruning in place won't.
+    fx.write("src/order/Unreported.java", "class Unreported {}\n");
+    events.lock().clear();
+
+    assert!(idx.set_scope(Vec::new(), vec!["**/node_modules".into(), "**/target".into(), "/build".into()],));
+    assert!(idx.wait_idle(WAIT));
+
+    let indexing_events = events
+        .lock()
+        .iter()
+        .filter(|e| matches!(e, IdeEvent::IndexState { indexing: true, .. } | IdeEvent::Task { done: false, .. }))
+        .count();
+    assert_eq!(indexing_events, 0, "tightening excludes must not trigger a full Indexing scan");
+    assert!(files(&idx, "gen.rs").is_empty(), "newly excluded files must be pruned");
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).is_empty(), "pruned symbols must vanish");
+    assert!(files(&idx, "Unreported").is_empty(), "pruning must not walk the project");
+    assert!(files(&idx, "main.rs").contains(&"src/main.rs".to_owned()), "other files stay indexed");
+
+    // Widening excludes back still triggers a full rescan so previously excluded files return.
+    assert!(idx.set_scope(Vec::new(), vec!["**/node_modules".into(), "**/target".into()]));
+    assert!(idx.wait_idle(WAIT));
+    assert!(files(&idx, "gen.rs").contains(&"build/gen.rs".to_owned()));
+    assert!(symbols(&idx, "generated_artifact", SymbolFilter::All).contains(&"generated_artifact".to_owned()));
 }

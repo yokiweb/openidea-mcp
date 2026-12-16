@@ -1,18 +1,22 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { DEFAULT_DEPLOYMENT_SERVER } from "@/platform/remoteSettings";
+import { DEFAULT_DEPLOYMENT_SERVER, DEFAULT_SSH_CONFIG } from "@/platform/remoteSettings";
+import { sshTargetId, type RemoteHostTarget } from "./model";
 import {
   chooseUploadFiles,
   chooseUploadFolder,
   downloadTo,
   downloadToProject,
   ensureRoot,
+  navigateRoot,
+  readRemoteFile,
   syncWithLocal,
   uploadLocalInto,
 } from "./remoteHost";
-import { useDeployment } from "./store";
+import { promptSecret, useDeployment } from "./store";
 
 const ipc = vi.hoisted(() => ({
   root: vi.fn(),
+  resolveRoot: vi.fn(),
   list: vi.fn(),
   download: vi.fn(),
   downloadInto: vi.fn(),
@@ -21,9 +25,15 @@ const ipc = vi.hoisted(() => ({
   fsEntryKind: vi.fn(),
   selection: vi.fn(() => ["/project/src"] as string[]),
   upload: vi.fn(),
+  remoteOpen: vi.fn(),
+  remoteReadBytes: vi.fn(),
   report: vi.fn(),
   confirm: vi.fn(),
   compare: vi.fn(),
+  workflowSettings: vi.fn(() => ({
+    deployment: { servers: [] as unknown[], groups: [], defaultServer: null, autoUpload: "never" },
+    ssh: { configs: [] as unknown[] },
+  })),
 }));
 vi.mock("./actions", () => ({
   downloadPaths: ipc.download,
@@ -39,6 +49,7 @@ vi.mock("@/platform/dialog", () => ({ open: (...args: unknown[]) => ipc.openDial
 vi.mock("@/platform/project", () => ({
   useProject: { getState: () => ({ project: { root: "/project" } }), subscribe: vi.fn() },
 }));
+vi.mock("@/platform/workflowSettings", () => ({ workflowSettings: () => ipc.workflowSettings() }));
 vi.mock("@/workbench/contributions", () => ({
   notifications: () => ({ notify: ipc.notify }),
   projectViewSelection: () => ipc.selection(),
@@ -49,21 +60,27 @@ vi.mock("@/platform/ipc", async (original) => ({
   isTauri: () => true,
   commands: {
     deployServerRoot: ipc.root,
+    remoteResolveRoot: ipc.resolveRoot,
     remoteList: ipc.list,
     fsEntryKind: ipc.fsEntryKind,
     remoteUploadInto: ipc.upload,
+    remoteOpen: ipc.remoteOpen,
+    remoteReadBytes: ipc.remoteReadBytes,
   },
 }));
 
 beforeEach(() => {
-  useDeployment.setState({ trees: {} });
+  useDeployment.setState({ trees: {}, customRoots: {} });
   vi.clearAllMocks();
   ipc.root.mockResolvedValue({ status: "ok", data: { root: "/srv", mappings: [] } });
+  ipc.resolveRoot.mockResolvedValue({ status: "ok", data: "/home/dev" });
   ipc.list.mockResolvedValue({ status: "ok", data: [] });
   ipc.openDialog.mockResolvedValue("/project/src");
   ipc.fsEntryKind.mockResolvedValue({ status: "ok", data: "dir" });
   ipc.selection.mockReturnValue(["/project/src"]);
   ipc.upload.mockResolvedValue({ status: "ok", data: { files: 1, skipped: 0, errors: [] } });
+  ipc.remoteOpen.mockResolvedValue({ status: "ok", data: "/cache/srv/a.txt" });
+  ipc.remoteReadBytes.mockResolvedValue({ status: "ok", data: "T0s=" });
   ipc.confirm.mockResolvedValue(false);
 });
 
@@ -267,4 +284,98 @@ it("Sync with Local… on an unmapped path says so and compares nothing", async 
   expect(ipc.notify).toHaveBeenCalledWith(
     expect.objectContaining({ level: "warning", title: "Not mapped to a project path", body: "logs" }),
   );
+});
+
+it("resolves home root and navigates custom folders for direct SSH targets", async () => {
+  const sshTarget: RemoteHostTarget = {
+    kind: "ssh",
+    id: sshTargetId("prod"),
+    label: "SSH: Prod",
+    config: { ...DEFAULT_SSH_CONFIG, id: "prod", name: "Prod", host: "prod.example" },
+  };
+  await ensureRoot(sshTarget);
+  expect(ipc.resolveRoot).toHaveBeenCalledWith({ kind: "sftp", ssh: "prod" }, "~");
+  expect(ipc.list).toHaveBeenCalledWith({ kind: "sftp", ssh: "prod" }, "/home/dev");
+  expect(useDeployment.getState().trees[sshTarget.id]?.root).toBe("/home/dev");
+
+  ipc.resolveRoot.mockResolvedValueOnce({ status: "ok", data: "/var/log" });
+  await navigateRoot(sshTarget, "/var/log");
+  expect(ipc.resolveRoot).toHaveBeenLastCalledWith({ kind: "sftp", ssh: "prod" }, "/var/log");
+  expect(ipc.list).toHaveBeenLastCalledWith({ kind: "sftp", ssh: "prod" }, "/var/log");
+  expect(useDeployment.getState().trees[sshTarget.id]?.root).toBe("/var/log");
+
+  await uploadLocalInto(sshTarget, ["/Users/dev/app.tar.gz"], "/var/log");
+  expect(ipc.upload).toHaveBeenCalledWith(
+    { kind: "sftp", ssh: "prod" },
+    ["/Users/dev/app.tar.gz"],
+    "/var/log",
+    false,
+    expect.any(Number),
+  );
+});
+
+it("readRemoteFile reads remote bytes via remoteReadBytes without touching remoteOpen or cached listings", async () => {
+  ipc.workflowSettings.mockReturnValue({
+    deployment: { servers: [uploadServer], groups: [], defaultServer: null, autoUpload: "never" },
+    ssh: { configs: [] },
+  });
+
+  expect(await readRemoteFile("missing", "/srv/a.txt", 1024)).toBeNull();
+  expect(ipc.remoteReadBytes).not.toHaveBeenCalled();
+
+  ipc.remoteReadBytes.mockResolvedValueOnce({ status: "ok", data: "T0s=" });
+  expect(await readRemoteFile("upload", "/srv/shrank.bin", 1024)).toEqual(Uint8Array.of(79, 75));
+  expect(ipc.remoteReadBytes).toHaveBeenCalledWith({ kind: "sftp", ssh: "ssh" }, "/srv/shrank.bin", 1024);
+  expect(ipc.remoteOpen).not.toHaveBeenCalled();
+
+  // Oversized / folder rejections from remoteReadBytes return null instead of throwing.
+  ipc.remoteReadBytes.mockResolvedValueOnce({
+    status: "error",
+    error: { kind: "invalidInput", message: "File exceeds maximum size of 1024 bytes" },
+  });
+  expect(await readRemoteFile("upload", "/srv/unlisted-big.bin", 1024)).toBeNull();
+
+  // User cancellation still propagates so multi-file drops stop prompting.
+  ipc.remoteReadBytes.mockResolvedValueOnce({
+    status: "error",
+    error: { kind: "cancelled", message: "Cancelled" },
+  });
+  await expect(readRemoteFile("upload", "/srv/a.txt", 1024)).rejects.toThrow();
+});
+
+it("promptSecret queues concurrent prompts FIFO instead of falsely cancelling the first caller", async () => {
+  const first = promptSecret("ssh-a", "Password A");
+  const second = promptSecret("ssh-b", "Password B");
+
+  expect(useDeployment.getState().secret?.ssh).toBe("ssh-a");
+  useDeployment.getState().secret!.resolve({ secret: "pw-a", save: false });
+  expect(await first).toEqual({ secret: "pw-a", save: false });
+
+  expect(useDeployment.getState().secret?.ssh).toBe("ssh-b");
+  useDeployment.getState().secret!.resolve({ secret: "pw-b", save: true });
+  expect(await second).toEqual({ secret: "pw-b", save: true });
+  expect(useDeployment.getState().secret).toBeNull();
+});
+
+it("promptSecret asks once for concurrent requests to the same SSH configuration", async () => {
+  const first = promptSecret("ssh-a", "Password A");
+  const other = promptSecret("ssh-b", "Password B");
+  const again = promptSecret("ssh-a", "Password A");
+  expect(again).toBe(first);
+
+  useDeployment.getState().secret!.resolve({ secret: "pw-a", save: false });
+  expect(await again).toEqual({ secret: "pw-a", save: false });
+
+  // The next prompt is the other configuration, not a second one for ssh-a.
+  expect(useDeployment.getState().secret?.ssh).toBe("ssh-b");
+  useDeployment.getState().secret!.resolve(null);
+  expect(await other).toBeNull();
+  expect(useDeployment.getState().secret).toBeNull();
+
+  // Once answered, a later request asks again.
+  const later = promptSecret("ssh-a", "Password A");
+  expect(later).not.toBe(first);
+  expect(useDeployment.getState().secret?.ssh).toBe("ssh-a");
+  useDeployment.getState().secret!.resolve(null);
+  expect(await later).toBeNull();
 });

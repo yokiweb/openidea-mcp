@@ -27,11 +27,14 @@ import {
   documentSynced,
   viewShown,
   isExternalChange,
+  vimJumpOrigin,
   transientChange,
   type EditorDocContext,
   type TextEditorHandle,
 } from "@/editor/api";
 import { showContextMenu } from "@/ui";
+import { usePlatform } from "@/platform/platformInfo";
+import { alignScrollOnWayland } from "../cm/alignScrollOnWayland";
 import { appearanceEffects, baseExtensions, compartments, contributionExtensions, prefsOf } from "../cm/setup";
 import { effectiveAppearance, localAppearanceField, setLocalAppearance, type LocalAppearanceKey } from "../cm/prefs";
 import { highlightingLevelOf, setHighlightingLevel, type HighlightingLevel } from "../cm/localAppearance";
@@ -46,10 +49,11 @@ import type { WorkspaceHistoryTarget } from "./workspaceHistory";
 import { isNavigation } from "./navHistory";
 
 export interface SlotHost {
+  locateTab?(tabId: string): { tab: { input: { path?: string } } } | null;
   onFocus(slot: EditorSlot): void;
   onBlur(slot: EditorSlot): void;
   /** `navigatedFrom`: the caret before a navigation transaction (mouse click, find, jump…). */
-  onSelection(slot: EditorSlot, navigatedFrom?: { line: number; col: number }): void;
+  onSelection(slot: EditorSlot, navigatedFrom?: { line: number; col: number }, vimOnlyJump?: boolean): void;
   onUserEdit(slot: EditorSlot, tr: Transaction): void;
   onContextMenu(slot: EditorSlot, e: MouseEvent): void;
   /** Escape in the editor (close the find bar…); return true when handled. */
@@ -208,7 +212,6 @@ export class EditorSlot {
         readOnly: this.model.getMeta().readOnly,
         docLength: this.model.sync.localText.length,
         appearanceOverride: next,
-        wrapOverride: this.model.softWrapOverride,
         renderedDocsOverride: this.model.renderedDocsOverride,
       }),
     ]);
@@ -248,6 +251,7 @@ export class EditorSlot {
 
   private slotExtensions() {
     return [
+      usePlatform.getState().os === "linux" ? alignScrollOnWayland : [],
       this.model.manager.workspaceHistory.extension(this.historyTarget),
       documentSynced.of(() => this.model.sync.whenIdle()),
       EditorView.updateListener.of((u) => {
@@ -319,7 +323,13 @@ export class EditorSlot {
       if (this.scroll) view.dispatch({ effects: this.scroll });
     }
     this.scroll = null;
-    this.handle = { view, ctx: this.model.ctx(), tabId: this.tabId };
+    const path = this.host.locateTab?.(this.tabId)?.tab.input.path;
+    this.handle = {
+      view,
+      ctx: this.model.ctx(),
+      tabId: this.tabId,
+      tabPath: path && path !== this.model.path && this.model.paths.has(path) ? path : undefined,
+    };
     _addEditor(this.handle);
     if (this.pendingReveal) {
       const r = this.pendingReveal;
@@ -385,11 +395,16 @@ export class EditorSlot {
     let selection = false;
     let reindented = false;
     let navigatedFrom: { line: number; col: number } | undefined;
+    let vimOnlyJump = false;
     for (const tr of trs) {
-      if (!navigatedFrom && tr.selection && isNavigation(tr)) {
-        const head = tr.startState.selection.main.head;
-        const line = tr.startState.doc.lineAt(head);
-        navigatedFrom = { line: line.number - 1, col: head - line.from };
+      if (!navigatedFrom && tr.selection) {
+        navigatedFrom = tr.annotation(vimJumpOrigin);
+        vimOnlyJump = navigatedFrom !== undefined;
+        if (!navigatedFrom && isNavigation(tr)) {
+          const head = tr.startState.selection.main.head;
+          const line = tr.startState.doc.lineAt(head);
+          navigatedFrom = { line: line.number - 1, col: head - line.from };
+        }
       }
       if (tr.docChanged && !isExternalChange(tr) && !tr.annotation(transientChange)) {
         this.model.onLocal(tr.changes, this, restoresVcsText(tr));
@@ -406,7 +421,7 @@ export class EditorSlot {
       if (tr.selection || tr.docChanged) selection = true;
     }
     if (reindented) this.model.redetectIndent();
-    if (selection) this.host.onSelection(this, navigatedFrom);
+    if (selection) this.host.onSelection(this, navigatedFrom, vimOnlyJump);
   }
 
   /** Applies a transaction as if the user made it (synced, undoable). */

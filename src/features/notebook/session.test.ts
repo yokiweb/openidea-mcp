@@ -158,6 +158,157 @@ describe("shared notebook mutation session", () => {
     expect(session.getState().snapshot?.cells[0]?.source).toBe("mine");
   });
 
+  type Cells = NotebookSnapshot["cells"];
+  async function duringReload(base: string, disk: string | ((cells: Cells) => Cells)) {
+    const m = model();
+    const cell = { ...m.read().cells[0]!, source: base };
+    const other = { ...cell, id: "cell-b", source: "other" };
+    m.replace({ ...m.read(), cells: [cell, other] });
+    const answer = deferred<void>();
+    const started = deferred<void>();
+    m.backend.reloadExternal = async () => {
+      const cells =
+        typeof disk === "string" ? [{ ...cell, source: disk }, other] : disk(structuredClone(m.read().cells));
+      m.replace({ ...m.read(), version: 2, cells });
+      const reloaded = structuredClone(m.read());
+      started.resolve();
+      await answer.promise;
+      return reloaded;
+    };
+    const session = new NotebookSession("/p/a.ipynb", m.backend, true);
+    await session.load();
+    changedOnDisk(session.path);
+    await started.promise;
+    let state = EditorState.create({ doc: base });
+    const type = (from: number, insert: string, to = from) => {
+      const tr = state.update({ changes: { from, to, insert } });
+      state = tr.state;
+      session.edit({ type: "setSource", cell: cell.id, source: state.doc.toString() });
+    };
+    return { m, session, type, answer };
+  }
+
+  it("keeps typing visible and holds Save until a reload of another cell answers", async () => {
+    const { m, session, type, answer } = await duringReload("😀", (cells) => {
+      cells[1]!.source = "on disk";
+      return cells;
+    });
+    const edit = vi.spyOn(m.backend, "edit");
+    type(2, "a");
+    const saved = session.save();
+    await Promise.resolve();
+    type(3, "b");
+    expect(session.cells()[0]!.source).toBe("😀ab");
+    expect(edit).not.toHaveBeenCalled();
+    answer.resolve();
+    await saved;
+    expect(m.read().cells.map((cell) => cell.source)).toEqual(["😀ab", "on disk"]);
+    expect(session.isDirty()).toBe(false);
+    await session.close();
+  });
+
+  it.each([
+    ["separate lines", "a = 1\nb = 2", "a = 10\nb = 2", 11, 11, "!"],
+    ["identical insertions", "x = 1", "x = 11", 4, 4, "1"],
+    ["append", "x = 1\nwork()\n", "x = 10\nwork()\nwork()\n", 13, 13, "work()\n"],
+    ["delete", "x = 1\nwork()\nwork()\n", "x = 10\nwork()\n", 13, 20, ""],
+    ["delete without newline", "x = 1\nwork()\nwork()\n", "x = 10\nwork()\n", 13, 19, ""],
+    ["paste over a selection", "x = 1\nwork()\n", "x = 10\nwork()\nwork()\n", 6, 12, "work()\nwork()"],
+  ])("keeps the draft when both sides edit the same cell (%s)", async (_, base, disk, from, to, insert) => {
+    const { m, session, type, answer } = await duringReload(base, disk);
+    type(from, insert, to);
+    const typed = base.slice(0, from) + insert + base.slice(to);
+    answer.resolve();
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    expect(m.read().cells[0]!.source).toBe(disk);
+    expect(session.pendingSources()).toEqual([{ cell: "cell-a", source: typed }]);
+    expect(session.isDirty()).toBe(true);
+    await session.close();
+  });
+
+  it.each([
+    ["removed", (cells: Cells) => cells.slice(1)],
+    ["replaced", (cells: Cells) => [{ ...cells[0]!, id: "new" }, cells[1]!]],
+    ["moved", (cells: Cells) => cells.reverse()],
+    ["converted", (cells: Cells) => [{ ...cells[0]!, cellType: "markdown" }, cells[1]!]],
+    ["executed", (cells: Cells) => [{ ...cells[0]!, executionCount: 1 }, cells[1]!]],
+  ] as const)("retains the draft when the edited cell was %s on disk", async (_, change) => {
+    const { m, session, type, answer } = await duringReload("original", change);
+    const edit = vi.spyOn(m.backend, "edit");
+    type(0, "unsaved", "original".length);
+    answer.resolve();
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    expect(session.pendingSources()).toEqual([{ cell: "cell-a", source: "unsaved" }]);
+    expect(edit).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("blocks a pending deletion of a cell edited on disk", async () => {
+    const { m, session, answer } = await duringReload("original", "external");
+    const edit = vi.spyOn(m.backend, "edit");
+    session.edit({ type: "deleteCell", cell: "cell-a" });
+    answer.resolve();
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    expect(edit).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("blocks the entire queue if a later draft conflicts", async () => {
+    const { m, session, type, answer } = await duringReload("original", "external");
+    const edit = vi.spyOn(m.backend, "edit");
+    session.edit({ type: "setSource", cell: "cell-b", source: "first" });
+    type(0, "second");
+    answer.resolve();
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    expect(edit).not.toHaveBeenCalled();
+    expect(session.pendingSources()).toEqual([
+      { cell: "cell-b", source: "first" },
+      { cell: "cell-a", source: "secondoriginal" },
+    ]);
+    await session.close();
+  });
+
+  it("keeps an inserted cell and applies typing to the original cell by id", async () => {
+    const { m, session, type, answer } = await duringReload("original", (cells) => [
+      { ...cells[0]!, id: "new", source: "inserted" },
+      ...cells,
+    ]);
+    type(8, "!");
+    answer.resolve();
+    await session.save();
+    expect(m.read().cells.map((cell) => cell.source)).toEqual(["inserted", "original!", "other"]);
+    await session.close();
+  });
+
+  it("retains overlapping edits as a conflict across Save and Retry until explicit discard", async () => {
+    const { m, session, type, answer } = await duringReload("f(1, 1)", "g(1, 1, 1)");
+    const save = vi.spyOn(m.backend, "save");
+    type(6, ", 1");
+    answer.resolve();
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    expect(session.getState().error).toContain("changed on disk");
+    expect(session.cells()[0]!.source).toBe("f(1, 1, 1)");
+    type(10, "!");
+    await expect(session.flush()).rejects.toThrow("changed on disk");
+    expect(session.isDirty()).toBe(true);
+    expect(session.pendingSources()).toEqual([{ cell: "cell-a", source: "f(1, 1, 1)!" }]);
+    expect(save).not.toHaveBeenCalled();
+    expect(m.read().cells[0]!.source).toBe("g(1, 1, 1)");
+    // The editor can still offer Discard when closing the last tab.
+    await session.prepareClose();
+    expect(session.isDirty()).toBe(true);
+    await expect(session.save()).rejects.toThrow("changed on disk");
+    m.backend.reload = m.backend.get;
+    await session.discard().finally(() => session.cancelClose());
+    expect(session.getState().error).toBeNull();
+    expect(session.cells()[0]!.source).toBe("g(1, 1, 1)");
+    expect(session.isDirty()).toBe(false);
+    session.edit({ type: "setSource", cell: "cell-a", source: "fresh edit" });
+    await session.save();
+    expect(m.read().cells[0]!.source).toBe("fresh edit");
+    await session.close();
+  });
+
   it("lists local interpreters without waiting for saved Jupyter servers", async () => {
     const m = model();
     let answer: (servers: JupyterServer[]) => void = () => {};
@@ -754,5 +905,84 @@ describe("notebookSessions", () => {
     markNotebookActive("/p/unopened.ipynb");
     expect([...notebookSessions()].map((s) => s.path)).toEqual([b, a]);
     await Promise.all([closeNotebook(a), closeNotebook(b)]);
+  });
+});
+
+describe("notebook run progress", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function running() {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+    const m = model();
+    const first = m.read().cells[0]!;
+    m.replace({ ...m.read(), cells: [first, { ...first, id: "cell-b" }] });
+    const done = deferred<NotebookSnapshot>();
+    const started = deferred<{ onmessage: (event: unknown) => void }>();
+    m.backend.execute = (_id, _cells, _python, _request, channel) => {
+      started.resolve(channel as never);
+      return done.promise;
+    };
+    const session = new NotebookSession("/p/a.ipynb", m.backend, true);
+    await session.load();
+    const execution = session.execute().catch(() => {});
+    const channel = await started.promise;
+    const send = (cell: string, key: string, status?: string) => {
+      channel.onmessage({
+        id: "document-a",
+        cell,
+        kind: "execution_timing",
+        version: 1,
+        changedCells: [cell],
+        content: { key, date: "2026-01-01T00:00:00Z", status },
+      });
+    };
+    const paint = () => frames.splice(0).forEach((frame) => frame(0));
+    const finish = async () => {
+      done.resolve(m.read());
+      await execution;
+    };
+    const state = () => ({
+      executing: session.getState().executing?.cell ?? null,
+      queued: [...session.getState().queued],
+    });
+    return { session, send, paint, finish, state };
+  }
+
+  it("queues every cell, then marks the one the kernel is busy with", async () => {
+    const run = await running();
+    expect(run.state()).toEqual({ executing: null, queued: ["cell-a", "cell-b"] });
+    run.send("cell-a", "iopub.status.busy");
+    run.paint();
+    expect(run.state()).toEqual({ executing: "cell-a", queued: ["cell-b"] });
+    run.send("cell-a", "shell.execute_reply");
+    run.paint();
+    expect(run.state()).toEqual({ executing: null, queued: ["cell-b"] });
+    run.send("cell-b", "iopub.status.busy");
+    run.paint();
+    expect(run.state()).toEqual({ executing: "cell-b", queued: [] });
+    await run.finish();
+    expect(run.state()).toEqual({ executing: null, queued: [] });
+  });
+
+  it("keeps each reply's status for the cell that got it", async () => {
+    const run = await running();
+    run.send("cell-a", "shell.execute_reply", "ok");
+    run.send("cell-b", "shell.execute_reply", "aborted");
+    expect([...run.session.replies].map(([cell, reply]) => [cell, reply.ok])).toEqual([
+      ["cell-a", true],
+      ["cell-b", false],
+    ]);
+    await run.finish();
+  });
+
+  it("drops queued cells on interrupt and ignores a frame left over after the run", async () => {
+    const run = await running();
+    run.send("cell-a", "iopub.status.busy");
+    await run.session.interrupt();
+    expect(run.state().queued).toEqual([]);
+    await run.finish();
+    run.paint();
+    expect(run.state()).toEqual({ executing: null, queued: [] });
   });
 });

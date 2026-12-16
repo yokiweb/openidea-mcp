@@ -39,7 +39,8 @@ import { installCellActions } from "./cellActions";
 import { installValueEditorActions } from "./valueEditorActions";
 import { registerResultTabActions } from "./resultTabActions";
 import { colorVar, supportsExplain } from "./model";
-import { SQL_LANGUAGE } from "./sqlLanguage";
+import { parseJetbrainsDataSources } from "./jetbrainsDataSources";
+import { DB_CONSOLES_ROOT, SQL_LANGUAGE } from "./sqlLanguage";
 import { TABLE_KIND, tableTitle, type TableRef } from "./tableInput";
 import { DIAGRAM_KIND, diagramTitle } from "./erDiagram";
 import { isCsvPath } from "./csv";
@@ -131,9 +132,11 @@ function consoleStartSchema(arg: unknown, id: string): string | undefined {
 function useDatabaseHeaderMenu(): MenuItem[] {
   const separate = useDatabase((s) => s.separateProceduresAndFunctions);
   const comments = useDatabase((s) => s.showTableComments);
+  const sizes = useDatabase((s) => s.showTableSizes);
   return [
     { kind: "action", action: "db.separateProceduresAndFunctions", checked: separate },
     { kind: "action", action: "db.showTableComments", checked: comments },
+    { kind: "action", action: "db.showTableSizes", checked: sizes },
   ];
 }
 
@@ -222,7 +225,7 @@ export function activate(): () => void {
         if (disposed || current !== consolesRootGeneration) return;
         consolesDir = path;
         unregisterConsolesRoot = registerProjectViewRoot({
-          id: "db-consoles",
+          id: DB_CONSOLES_ROOT,
           label: tx("Database Consoles"),
           icon: "db-consoles",
           path,
@@ -289,7 +292,7 @@ export function activate(): () => void {
       id: "database.console",
       order: 57,
       extensions: lazyEditorExtension(
-        (ctx) => ctx.language === SQL_LANGUAGE && !ctx.virtual && !ctx.readOnly,
+        (ctx) => ctx.language === SQL_LANGUAGE && !ctx.virtual,
         () => import("./console").then((m) => m.consoleExtension),
       ),
     }),
@@ -314,6 +317,7 @@ export function activate(): () => void {
         catalogs: {},
         schemas: {},
         tables: {},
+        tableSizes: {},
         details: {},
         objects: {},
         completion: {},
@@ -582,7 +586,12 @@ export function activate(): () => void {
       },
     ]),
   ];
-  provideDatabaseService({ openConsole, openConsoleWith, openTableData });
+  provideDatabaseService({
+    openConsole,
+    openConsoleWith,
+    openTableData,
+    parseJetBrainsDataSources: parseJetbrainsDataSources,
+  });
   return () => {
     disposed = true;
     provideDatabaseService(undefined);
