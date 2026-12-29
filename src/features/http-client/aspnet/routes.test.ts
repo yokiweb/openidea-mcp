@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 import { aspnetRoutes, maskCSharp, normalizeTemplate, parseAspnet, type AspnetRoute } from "./routes";
 
@@ -416,7 +416,9 @@ describe("the aspnet-app fixture", () => {
     const files = walk(root)
       .filter((f) => /\.(cs|cshtml)$/.test(f))
       .sort()
-      .map((path) => parseAspnet({ path, rel: relative(root, path), text: readFileSync(path, "utf8") }));
+      .map((path) =>
+        parseAspnet({ path, rel: relative(root, path).replaceAll(sep, "/"), text: readFileSync(path, "utf8") }),
+      );
     expect(shown(aspnetRoutes(files)).sort()).toEqual([
       "* /Admin/Dashboard/Index DashboardController.Index",
       "* /Home/Error HomeController.Error",

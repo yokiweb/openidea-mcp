@@ -12,7 +12,7 @@ import {
   type RecentProjectGroup,
   type RemoteTarget,
 } from "@/platform/ipc";
-import { closeProject, confirmLeaveProject, openProject, useProject } from "@/platform/project";
+import { confirmLeaveProject, openProject, useProject } from "@/platform/project";
 import {
   connectRemote,
   forgetRemote,
@@ -102,6 +102,7 @@ const REMOTE_KIND_LABEL: Record<RemoteTarget["kind"], string> = {
   ssh: "SSH",
   wsl: "WSL",
   devContainer: "Dev Container",
+  iroh: "P2P",
 };
 
 function remoteDetails(
@@ -169,18 +170,13 @@ async function openRecentNow(
     return false;
   }
   if (import.meta.env.VITE_OPENIDEA_PHONE) {
-    const { directPhoneProject, forgetPhoneProject, lastPhoneProject, openPhoneProject } =
-      await import("@/phone/project");
-    const direct = directPhoneProject(project.path);
-    if (!direct && lastPhoneProject() === project.path) return true;
+    const { switchPhoneProject, lastPhoneProject, openPhoneProject } = await import("@/phone/project");
+    const switching = switchPhoneProject(project.path);
+    if (switching) return switching;
+    if (lastPhoneProject() === project.path) return true;
     if (!(await confirmLeaveProject(false))) return false;
     useRecent.setState({ opening: project.path });
     try {
-      if (direct) {
-        await closeProject();
-        forgetPhoneProject();
-        return await direct();
-      }
       const next = await openPhoneProject(project.path);
       useProject.setState({ project: next, settings: next.settings, lightEdit: false });
       return true;
@@ -309,6 +305,8 @@ export function filterRecent(projects: readonly RecentProject[], query: string, 
   if (!q) return all;
   const byName: RecentMatch[] = [];
   const byPath: RecentMatch[] = [];
+  const byKind: RecentMatch[] = [];
+  const qLower = q.toLowerCase();
   for (const m of all) {
     const name = fuzzyMatch(m.project.name, q);
     if (name) {
@@ -316,9 +314,15 @@ export function filterRecent(projects: readonly RecentProject[], query: string, 
       continue;
     }
     const path = fuzzyMatch(m.displayPath, q);
-    if (path && isCompactMatch(path)) byPath.push({ ...m, pathMatch: path });
+    if (path && isCompactMatch(path)) {
+      byPath.push({ ...m, pathMatch: path });
+      continue;
+    }
+    if (m.remote && m.remote.kindLabel.toLowerCase().includes(qLower)) {
+      byKind.push(m);
+    }
   }
-  return [...byName, ...byPath];
+  return [...byName, ...byPath, ...byKind];
 }
 
 /** Rejects very scattered subsequence matches over long paths (noise). */

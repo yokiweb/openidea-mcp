@@ -246,10 +246,14 @@ fn install_package(
     let result = (|| {
         std::fs::create_dir_all(&staging)?;
         copy_file(&src.join(ide_extension::MANIFEST_FILE), &staging.join(ide_extension::MANIFEST_FILE))?;
+        let mut last_dir = Path::new("");
         for file in files {
             let to = staging.join(file);
-            if let Some(dir) = to.parent() {
-                std::fs::create_dir_all(dir)?;
+            if let Some(dir) = file.parent()
+                && dir != last_dir
+            {
+                std::fs::create_dir_all(staging.join(dir))?;
+                last_dir = dir;
             }
             copy_file(&src.join(file), &to)?;
         }

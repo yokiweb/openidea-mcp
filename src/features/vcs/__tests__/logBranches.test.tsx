@@ -786,8 +786,8 @@ describe("Git Log branches pane with several repositories", () => {
         .getAllByRole("treeitem")
         .find((row) => row.textContent?.startsWith(name) && row.getAttribute("aria-level") === "2")
         ?.querySelector<HTMLElement>("[data-repo-color]")?.style.background;
-    expect(colour("a")).toBe("var(--project-color-1)");
-    expect(colour("b")).toBe("var(--project-color-2)");
+    expect(colour("a")).toBe("var(--repo-color-1)");
+    expect(colour("b")).toBe("var(--repo-color-2)");
   });
 
   it("sums merged branch counts and reveals exact counts in the tooltip and grouped rows", async () => {
@@ -861,6 +861,20 @@ describe("Git Log branches pane with several repositories", () => {
       ["/p/a", []],
       ["/p/b", []],
     ]);
+  });
+
+  it("does not send a branch only another repository owns to a log scoped away from it", async () => {
+    // `other` exists in /p/b only; the Paths filter scopes this log to /p/a, so /p/a's
+    // query must drop it instead of failing on a revision it cannot resolve. The path is
+    // a subdirectory so the Recent entry it leaves behind is not labelled like repo "a".
+    useGitLog.setState({ filters: { ...emptyFilters(), branches: ["main", "other"], paths: ["/p/a/src"] } });
+    render(<FilterBar />);
+    act(() => setLogBranches(["main", "other"]));
+    await waitFor(() => expect(vcsLog).toHaveBeenCalled());
+    for (const [repo, query] of vcsLog.mock.calls) {
+      expect(repo).toBe("/p/a");
+      expect(query.branches).toEqual(["main"]);
+    }
   });
 
   it("keeps the Paths filter when activating and clearing a repository branch", async () => {

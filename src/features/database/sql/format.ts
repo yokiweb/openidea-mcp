@@ -320,7 +320,7 @@ function formatStatement(items: Item[], base: string, driver: SqlDriver, wordCas
     } else {
       if (
         !atLineStart() &&
-        !(driver === "snowflake" && isTightPath(prev, it)) &&
+        !((driver === "snowflake" || driver === "postgres") && isTightPath(prev, it)) &&
         spaceBefore(prev, it, items[i - 2], unary)
       )
         line += " ";
@@ -382,7 +382,10 @@ function isOperatorLike(t: Item): boolean {
   return t.kind === "word" && isReserved(t.text);
 }
 
-/** Snowflake `col:key` / `col['key']`: a colon or bracket written without spaces stays so. */
+/**
+ * Snowflake `col:key` / `col['key']`, PostgreSQL `int[]` / `arr[1:2]`: a colon or bracket written
+ * without spaces stays so.
+ */
 function isTightPath(prev: Item | null, it: Item): boolean {
   return (
     !!prev &&

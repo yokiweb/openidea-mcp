@@ -206,14 +206,22 @@ pub(super) fn icon_theme(pkg: &Package, decl: toml::Value) -> Result<UiDecl, Str
         }
     }
 
+    use rayon::prelude::*;
+    let prefix = svg_prefix(&d.id);
     let mut assets = Vec::with_capacity(theme.icon_definitions.len() + 1);
     let mut files = vec![d.path.clone()];
     for (icon, def) in &theme.icon_definitions {
         let dark = def.dark().map(|path| (path, DARK_SUFFIX));
         for (path, suffix) in std::iter::once((def.light(), "")).chain(dark) {
-            let clean = read_icon(pkg, path, MAX_SVG)?;
-            assets.push((format!("{}{icon}{suffix}", svg_prefix(&d.id)), clean));
+            assets.push((format!("{prefix}{icon}{suffix}"), String::new()));
             files.push(path.clone());
+        }
+    }
+    // Bound speculative reads after an invalid SVG and report the first error in declaration order.
+    for (paths, batch) in files[1..].chunks(256).zip(assets.chunks_mut(256)) {
+        let results: Vec<_> = paths.par_iter().with_min_len(32).map(|path| read_icon(pkg, path, MAX_SVG)).collect();
+        for ((_, svg), result) in batch.iter_mut().zip(results) {
+            *svg = result?;
         }
     }
     let map = serde_json::json!({
@@ -739,6 +747,25 @@ mod tests {
         t.insert("label".into(), "M".into());
         t.insert("path".into(), "theme.json".into());
         icon_theme(&pkg, toml::Value::Table(t))
+    }
+
+    #[test]
+    fn icon_batches_keep_dark_variants_and_report_the_first_invalid_file() {
+        let mut defs = BTreeMap::new();
+        for i in 0..255 {
+            defs.insert(format!("a{i}"), serde_json::json!("icons/file.svg"));
+        }
+        defs.insert("rust".into(), serde_json::json!({"light":"icons/rust.svg", "dark":"icons/rust-dark.svg"}));
+        let theme =
+            |defs: &BTreeMap<String, serde_json::Value>| serde_json::json!({"iconDefinitions": defs}).to_string();
+        let decl = load(&theme(&defs)).unwrap();
+        assert_eq!(decl.files[256], PathBuf::from("icons/rust.svg"));
+        assert_eq!(decl.files[257], PathBuf::from("icons/rust-dark.svg"));
+        assert_eq!(decl.assets[255].0, format!("{}rust", svg_prefix("m")));
+        assert_eq!(decl.assets[256].0, format!("{}rust{DARK_SUFFIX}", svg_prefix("m")));
+        defs.insert("a0".into(), serde_json::json!("icons/first.svg"));
+        defs.insert("a99".into(), serde_json::json!("icons/second.svg"));
+        assert!(load(&theme(&defs)).err().unwrap().contains("first.svg"));
     }
 
     fn with(extra: &str) -> String {

@@ -1,13 +1,14 @@
 //! Task worktrees and the changes made in them.
 
 use crate::model::{AgentChange, AgentChanges, AgentCommit};
-use ide_core::{IdeError, IdeResult, IpcPath};
+use ide_core::{CancellationToken, IdeError, IdeResult, IpcPath};
 use ide_vcs::{ChangeKind, LogQuery, Repo};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -63,16 +64,16 @@ fn discover(path: &Path) -> IdeResult<Option<Repo>> {
 /// submodule), with the folder their files are named from: the root of the repository holding
 /// `cwd`, else `cwd`. `None` when only the repository holding `cwd` (if any) is there.
 /// Repositories in folders the outer one ignores are left out, as their files are.
-fn nested_repos(cwd: &Path) -> IdeResult<Option<(PathBuf, Vec<Repo>)>> {
+fn nested_repos(cwd: &Path) -> IdeResult<Option<(PathBuf, Vec<Arc<Repo>>)>> {
     let Ok(cwd) = dunce::canonicalize(cwd) else { return Ok(None) };
     let found = ide_vcs::Repos::discover_unignored(&cwd, &|_| false)?;
     if found.all().iter().all(|r| cwd.starts_with(r.root())) {
         return Ok(None);
     }
     let base = found.all().iter().map(|r| r.root()).filter(|r| cwd.starts_with(r)).max().unwrap_or(&cwd).to_path_buf();
-    let mut repos = Vec::new();
-    for r in found.all() {
-        repos.extend(discover(r.root())?);
+    let repos: Vec<Arc<Repo>> = found.all().to_vec();
+    for repo in &repos {
+        repo.set_execution_allowed(true);
     }
     Ok(Some((base, repos)))
 }
@@ -85,7 +86,7 @@ pub(crate) fn spans_repos(cwd: &Path) -> bool {
 /// The repositories a turn's files are in, and the folder those files are named from.
 struct TurnRepos {
     base: PathBuf,
-    repos: Vec<Repo>,
+    repos: Vec<Arc<Repo>>,
     /// The project holds nested repositories: each one's `HEAD` is recorded on its own.
     nested: bool,
 }
@@ -95,7 +96,11 @@ impl TurnRepos {
         if let Some((base, repos)) = nested_repos(cwd)? {
             return Ok(Some(Self { base, repos, nested: true }));
         }
-        Ok(discover(cwd)?.map(|repo| Self { base: repo.root().to_path_buf(), repos: vec![repo], nested: false }))
+        Ok(discover(cwd)?.map(|repo| Self {
+            base: repo.root().to_path_buf(),
+            repos: vec![Arc::new(repo)],
+            nested: false,
+        }))
     }
 
     /// The innermost repository holding `path`.
@@ -113,8 +118,8 @@ fn root_key(root: &Path) -> String {
     root.to_string_lossy().into_owned()
 }
 
-fn owning_repo<'a>(repos: &'a [Repo], path: &Path) -> Option<&'a Repo> {
-    repos.iter().filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().as_os_str().len())
+fn owning_repo<'a>(repos: &'a [Arc<Repo>], path: &Path) -> Option<&'a Repo> {
+    repos.iter().map(Arc::as_ref).filter(|r| path.starts_with(r.root())).max_by_key(|r| r.root().as_os_str().len())
 }
 
 /// `path` as a task in `base` names it, if it is not in a repository nested below `repo` (that
@@ -130,7 +135,7 @@ fn nested_rel(base: &Path, repo: &Repo, roots: &[PathBuf], path: &Path) -> Optio
 }
 
 /// The uncommitted changes in every repository of the project, against each one's `HEAD`.
-fn nested_changes(base: &Path, repos: &[Repo], touched: Option<&BTreeSet<String>>) -> IdeResult<Vec<AgentChange>> {
+fn nested_changes(base: &Path, repos: &[Arc<Repo>], touched: Option<&BTreeSet<String>>) -> IdeResult<Vec<AgentChange>> {
     let roots: Vec<PathBuf> = repos.iter().map(|r| r.root().to_path_buf()).collect();
     // Match deletions too: find the owner by path components, not by opening the file.
     // Display paths use slash separators and lossy Unicode (see nested_rel). If a checkout's
@@ -760,7 +765,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The bytes of `path` (`Some(None)`: no file there), or `None` when it is there but can't be read.
-fn existing(path: &Path) -> Option<Option<Vec<u8>>> {
+pub(crate) fn existing(path: &Path) -> Option<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Some(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
@@ -1387,52 +1392,116 @@ pub(crate) fn stamp(path: &Path) -> Stamp {
 }
 
 /// The files already changed in `cwd` against `HEAD`, stamped so later edits to them show.
+#[cfg(test)]
 pub(crate) fn snapshot(cwd: &Path) -> IdeResult<BTreeMap<String, Stamp>> {
     Ok(snapshot_with_untracked(cwd)?.before)
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct CheckoutSnapshot {
+    pub base: Option<PathBuf>,
     pub before: BTreeMap<String, Stamp>,
     pub untracked: BTreeSet<String>,
 }
 
 pub(crate) fn snapshot_with_untracked(cwd: &Path) -> IdeResult<CheckoutSnapshot> {
-    let Some(at) = snapshot_repos(cwd)? else { return Ok(CheckoutSnapshot::default()) };
-    snapshot_files(&at)
+    let Some(at) = TurnRepos::of(cwd)? else { return Ok(CheckoutSnapshot::default()) };
+    snapshot_files(&at, None)
 }
 
-fn snapshot_repos(cwd: &Path) -> IdeResult<Option<TurnRepos>> {
-    if let Some((base, repos)) = nested_repos(cwd)? {
-        return Ok(Some(TurnRepos { base, repos, nested: true }));
+/// Bounded worker count when reading status across nested repositories. Keeps multi-repo
+/// workspaces responsive without saturating the macOS VFS lock or allocator.
+const MAX_STATUS_WORKERS: usize = 4;
+
+struct RepoSnapshotRow {
+    rel: Option<(String, Stamp, bool)>,
+    renamed_from: Option<String>,
+}
+
+fn snapshot_one_repo(base: &Path, nested: bool, roots: &[PathBuf], repo: &Repo) -> IdeResult<Vec<RepoSnapshotRow>> {
+    let mut rows = Vec::new();
+    for status in repo.status()? {
+        let rel = if nested { nested_rel(base, repo, roots, &status.path) } else { Some(status.rel_path) };
+        let rel_entry = rel.map(|rel| {
+            let is_untracked = status.staged.is_none() && status.unstaged == Some(ChangeKind::Untracked);
+            (rel, stamp(&status.path), is_untracked)
+        });
+        let renamed_from = status
+            .renamed_from
+            .and_then(|old| if nested { nested_rel(base, repo, roots, &repo.root().join(old)) } else { Some(old) });
+        rows.push(RepoSnapshotRow { rel: rel_entry, renamed_from });
     }
-    Ok(Repo::discover(cwd)?.map(|repo| TurnRepos { base: repo.root().to_path_buf(), repos: vec![repo], nested: false }))
+    Ok(rows)
 }
 
-fn snapshot_files(at: &TurnRepos) -> IdeResult<CheckoutSnapshot> {
+fn snapshot_files(at: &TurnRepos, cancel: Option<&CancellationToken>) -> IdeResult<CheckoutSnapshot> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(IdeError::cancelled());
+    }
     // Status and stamps only: no diffs or line counts, which would read every untracked file.
     let roots: Vec<PathBuf> = at.repos.iter().map(|r| r.root().to_path_buf()).collect();
+    let per_repo: Vec<Vec<RepoSnapshotRow>> = if at.repos.len() <= 1 {
+        let mut out = Vec::with_capacity(at.repos.len());
+        for repo in &at.repos {
+            out.push(snapshot_one_repo(&at.base, at.nested, &roots, repo)?);
+        }
+        out
+    } else {
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let slots: Vec<Mutex<Option<IdeResult<Vec<RepoSnapshotRow>>>>> =
+            (0..at.repos.len()).map(|_| Mutex::new(None)).collect();
+        let workers = at.repos.len().min(MAX_STATUS_WORKERS);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if aborted.load(Ordering::Acquire) || cancel.is_some_and(CancellationToken::is_cancelled) {
+                            aborted.store(true, Ordering::Release);
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= at.repos.len() {
+                            break;
+                        }
+                        let res = snapshot_one_repo(&at.base, at.nested, &roots, &at.repos[index]);
+                        if res.is_err() {
+                            aborted.store(true, Ordering::Release);
+                        }
+                        *slots[index].lock() = Some(res);
+                    }
+                });
+            }
+        });
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IdeError::cancelled());
+        }
+        let mut out = Vec::with_capacity(at.repos.len());
+        for slot in slots {
+            match slot.into_inner() {
+                Some(Ok(rows)) => out.push(rows),
+                Some(Err(err)) => return Err(err),
+                None => return Err(IdeError::cancelled()),
+            }
+        }
+        out
+    };
     let mut before = BTreeMap::new();
     let mut untracked = BTreeSet::new();
-    for repo in &at.repos {
-        for status in repo.status()? {
-            let rel = if at.nested { nested_rel(&at.base, repo, &roots, &status.path) } else { Some(status.rel_path) };
-            if let Some(rel) = rel {
-                if status.staged.is_none() && status.unstaged == Some(ChangeKind::Untracked) {
+    for rows in per_repo {
+        for row in rows {
+            if let Some((rel, st, is_untracked)) = row.rel {
+                if is_untracked {
                     untracked.insert(rel.clone());
                 }
-                before.insert(rel, stamp(&status.path));
+                before.insert(rel, st);
             }
-            if let Some(old) = status.renamed_from {
-                let rel =
-                    if at.nested { nested_rel(&at.base, repo, &roots, &repo.root().join(old)) } else { Some(old) };
-                if let Some(rel) = rel {
-                    before.entry(rel).or_insert(None);
-                }
+            if let Some(old) = row.renamed_from {
+                before.entry(old).or_insert(None);
             }
         }
     }
-    Ok(CheckoutSnapshot { before, untracked })
+    Ok(CheckoutSnapshot { base: Some(at.base.clone()), before, untracked })
 }
 
 /// The files whose state changed between two snapshots of a checkout: edited, new, deleted,
@@ -1464,11 +1533,22 @@ pub(crate) fn without_untouched(changes: Vec<AgentChange>, before: &BTreeMap<Str
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Entry {
     link: bool,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     /// For a link on Windows that was one to a folder (`Some(true)`) or to a file: what a copy
     /// kept of it, so the link comes back as it was. `None`: not known, as for one Git holds.
     #[cfg_attr(not(windows), allow(dead_code))]
     dir: Option<bool>,
+}
+
+impl Entry {
+    pub(crate) fn is_link(&self) -> bool {
+        self.link
+    }
+
+    /// A file's `bytes`, or with `link` the target a link names.
+    pub(crate) fn new(link: bool, bytes: Vec<u8>) -> Self {
+        Self { link, bytes, dir: None }
+    }
 }
 
 /// Entries are the same when they hold the same, whatever kind of link a link is.
@@ -1508,7 +1588,7 @@ fn links_above<'a>(path: &'a Path, native: &Path) -> impl Iterator<Item = &'a Pa
     path.ancestors().skip(1).take(folders).filter(|folder| redirects(folder))
 }
 
-fn under_link(path: &Path, native: &Path) -> bool {
+pub(crate) fn under_link(path: &Path, native: &Path) -> bool {
     links_above(path, native).next().is_some()
 }
 
@@ -1617,36 +1697,72 @@ fn has_link_copy(copy: &Path) -> bool {
 const SAVED_MAX: u64 = 8 * 1024 * 1024;
 const COPY_PASS_MAX: u64 = 256 * 1024 * 1024;
 
-fn saved_name(rel: &str) -> String {
+pub(crate) fn saved_name(rel: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     rel.hash(&mut hash);
     format!("{:016x}", hash.finish())
 }
 
+/// Keeps `entry` as the copy of `rel` in `dir`, unless they are too large to; whether it did.
+pub(crate) fn save_copy(dir: &Path, rel: &str, entry: &Entry) -> IdeResult<bool> {
+    if entry.bytes.len() as u64 > SAVED_MAX {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut copy = dir.join(saved_name(rel));
+    if entry.link {
+        copy.set_extension(if entry.dir == Some(true) { "dirlink" } else { "link" });
+    }
+    std::fs::write(copy, &entry.bytes)?;
+    Ok(true)
+}
+
 /// Copies the files in `before` (already changed in the checkout at `cwd` when the task started)
 /// into `dir`, so rolling back the task's changes to them restores the user's own edits.
 /// Whether anything was saved.
 pub(crate) fn save_before(cwd: &Path, snapshot: &CheckoutSnapshot, dir: &Path) -> IdeResult<bool> {
-    let Some(at) = snapshot_repos(cwd)? else { return Ok(false) };
-    Ok(!save_checkpoint_copies(&at.base, &snapshot.before, &snapshot.untracked, dir, |rel, _, _| saved_name(rel))?
+    let owned_base;
+    let base = match snapshot.base.as_deref() {
+        Some(base) => base,
+        None => {
+            let Some(at) = TurnRepos::of(cwd)? else { return Ok(false) };
+            owned_base = at.base;
+            &owned_base
+        }
+    };
+    Ok(!save_checkpoint_copies(base, &snapshot.before, &snapshot.untracked, dir, |rel, _, _| saved_name(rel))?
         .0
         .is_empty())
 }
 
 /// Copies the files of `before` that can be copied into `dir`, under the names `copy_name` gives
 /// (its last argument: whether the file is a link). Returns those saved and, of them, the links.
-fn save_checkpoint_copies(
+pub(crate) fn save_checkpoint_copies(
     root: &Path,
     before: &BTreeMap<String, Stamp>,
     untracked: &BTreeSet<String>,
     dir: &Path,
     copy_name: impl Fn(&str, &Stamp, bool) -> String,
 ) -> IdeResult<(BTreeSet<String>, BTreeSet<String>)> {
+    save_checkpoint_copies_cancellable(root, before, untracked, dir, copy_name, None)
+}
+
+pub(crate) fn save_checkpoint_copies_cancellable(
+    root: &Path,
+    before: &BTreeMap<String, Stamp>,
+    untracked: &BTreeSet<String>,
+    dir: &Path,
+    copy_name: impl Fn(&str, &Stamp, bool) -> String,
+    cancel: Option<&CancellationToken>,
+) -> IdeResult<(BTreeSet<String>, BTreeSet<String>)> {
     let mut saved = BTreeSet::new();
     let mut links = BTreeSet::new();
     let mut candidates = Vec::new();
     for (rel, stamp) in before {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IdeError::cancelled());
+        }
         if stamp.is_none() {
             continue;
         }
@@ -1675,6 +1791,9 @@ fn save_checkpoint_copies(
     let mut skipped = 0;
     let mut skipped_bytes = 0u64;
     for (_, len, rel, path, copy, link) in candidates {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IdeError::cancelled());
+        }
         if len > remaining {
             skipped += 1;
             skipped_bytes = skipped_bytes.saturating_add(len);
@@ -1693,6 +1812,65 @@ fn save_checkpoint_copies(
     // One that can't be copied is not saved, link or not.
     links.retain(|rel| saved.contains(rel));
     Ok((saved, links))
+}
+
+fn link_or_copy_file(src: &Path, dst: &Path, dir: &Path) -> io::Result<()> {
+    if dst.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) => {
+            let mut source = std::fs::File::open(src)?;
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            io::copy(&mut source, &mut temp)?;
+            temp.persist(dst)?;
+            Ok(())
+        }
+    }
+}
+
+/// Hard-links (or copies) immutable files just saved in `baseline_dir` into `turn_dir` under
+/// their stamped turn-copy names so Turn 0 avoids copying the same files twice.
+fn mirror_checkpoint_copies(
+    baseline_dir: &Path,
+    turn_dir: &Path,
+    before: &BTreeMap<String, Stamp>,
+    saved: &BTreeSet<String>,
+    links: &BTreeSet<String>,
+    cancel: Option<&CancellationToken>,
+) -> IdeResult<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut mirrored = BTreeSet::new();
+    let mut mirrored_links = BTreeSet::new();
+    for rel in saved {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IdeError::cancelled());
+        }
+        let Some(stamp) = before.get(rel) else { continue };
+        let link = links.contains(rel);
+        let src_stem = baseline_dir.join(saved_name(rel));
+        let dst_stem = turn_dir.join(turn_copy_name(rel, stamp, link));
+        let linked = if link {
+            let sidecar = ["link", "dirlink"].into_iter().find(|ext| src_stem.with_extension(ext).is_file());
+            match sidecar {
+                Some(ext) => {
+                    link_or_copy_file(&src_stem.with_extension(ext), &dst_stem.with_extension(ext), turn_dir).is_ok()
+                }
+                None => false,
+            }
+        } else {
+            link_or_copy_file(&src_stem, &dst_stem, turn_dir).is_ok()
+        };
+        if linked {
+            mirrored.insert(rel.clone());
+            if link {
+                mirrored_links.insert(rel.clone());
+            }
+        }
+    }
+    Ok((mirrored, mirrored_links))
 }
 
 fn copy_checkpoint(path: &Path, copy: &Path, dir: &Path, len: u64) -> io::Result<()> {
@@ -1777,7 +1955,8 @@ pub(crate) fn plan_selected<'a>(
             }
             let content = restore_content(cwd, rev, change, before, saved)?;
             let native = native_rel(&mut nested_base, cwd, change)?;
-            out.push(PutBack { rel: change.rel_path.clone(), native, path: change.path.0.clone(), content });
+            let (rel, path) = (change.rel_path.clone(), change.path.0.clone());
+            out.push(PutBack { rel, native, path, content, missing: false });
         }
     }
     check_links(&out)?;
@@ -1798,7 +1977,7 @@ pub(crate) fn plan_restore(
 
 /// Fails, before anything is put back, when `planned` writes into a linked folder it doesn't
 /// also remove.
-fn check_links(planned: &[PutBack]) -> IdeResult<()> {
+pub(crate) fn check_links(planned: &[PutBack]) -> IdeResult<()> {
     let removed: BTreeSet<&Path> = planned.iter().filter(|f| f.content.is_none()).map(|f| f.path.as_path()).collect();
     for file in planned.iter().filter(|f| f.content.is_some()) {
         // Only the outermost link counts: the ones seen through it go when it does.
@@ -2116,10 +2295,18 @@ pub(crate) struct TurnStart {
     /// The files among `before` with a copy in the task's turn folder.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub saved: BTreeSet<String>,
+    /// The files only gone from disk then, in a working copy that tells them from the ones
+    /// scheduled for deletion (`svn`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing: BTreeSet<String>,
     /// The files among `saved` that were links, kept as such: a link and a file can be stamped
     /// alike, so their copies are named apart.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub links: BTreeSet<String>,
+    /// The links at or above what a working copy's status listed then (`svn`): a link among
+    /// them was there as the turn began, not put there by it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub linked: BTreeSet<String>,
     /// The files that changed while the turn ran, recorded as it ended (`None` while it runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<BTreeSet<String>>,
@@ -2134,7 +2321,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// The name of the copy of `rel` as stamped `stamp`: the same while the file is unchanged.
-fn turn_copy_name(rel: &str, stamp: &Stamp, link: bool) -> String {
+pub(crate) fn turn_copy_name(rel: &str, stamp: &Stamp, link: bool) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(rel.as_bytes());
     // A link and a file can be stamped alike.
@@ -2158,7 +2345,7 @@ impl TurnStart {
     }
 
     /// The copy saved of `rel` as the turn began.
-    fn saved_copy(&self, rel: &str, dir: &Path) -> Option<Entry> {
+    pub(crate) fn saved_copy(&self, rel: &str, dir: &Path) -> Option<Entry> {
         self.saved.contains(rel).then_some(())?;
         let copy = dir.join(self.copy_name(rel)?);
         // What was saved is the kind it was: a file's copy isn't read as a link kept under the same name.
@@ -2170,24 +2357,136 @@ impl TurnStart {
     }
 }
 
-/// Records the checkout at `cwd` as a turn starts, with copies of its changed files in `dir`.
-/// A copy an earlier turn saved of a file unchanged since is used rather than made again, so
-/// starting a turn copies little more than what the turn before it changed.
-pub(crate) fn start_turn(cwd: &Path, dir: &Path) -> IdeResult<TurnStart> {
-    let Some(at) = TurnRepos::of(cwd)? else { return Ok(TurnStart { stamped: true, ..Default::default() }) };
+/// One working-tree status pass shared between a task's initial baseline and its first turn
+/// (and across attempts of a local comparison batch).
+#[derive(Clone, Default)]
+pub(crate) struct TurnSnapshot {
+    pub head: Option<String>,
+    pub heads: BTreeMap<String, String>,
+    pub snapshot: CheckoutSnapshot,
+    pub missing: BTreeSet<String>,
+    pub linked: BTreeSet<String>,
+    pub baseline_before: BTreeMap<String, Stamp>,
+}
+
+/// Both the task baseline (`.before`) and first-turn checkpoint (`.turn`) produced from one
+/// [`TurnSnapshot`] with one copy pass.
+pub(crate) struct InitialCheckpoint {
+    pub before: BTreeMap<String, Stamp>,
+    pub saved_baseline: bool,
+    pub turn: TurnStart,
+}
+
+/// Captures `HEAD`s and dirty file stamps in `cwd` with a single repository discovery and status pass.
+pub(crate) fn capture_turn_snapshot(cwd: &Path, cancel: Option<&CancellationToken>) -> IdeResult<Option<TurnSnapshot>> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(IdeError::cancelled());
+    }
+    let Some(at) = TurnRepos::of(cwd)? else { return Ok(None) };
     let mut heads = BTreeMap::new();
     let head = if at.nested {
         for repo in &at.repos {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(IdeError::cancelled());
+            }
             heads.extend(repo.head()?.1.map(|h| (root_key(repo.root()), h)));
         }
         None
     } else {
         at.repos[0].head()?.1
     };
-    // Read status with the same repository settings as at the turn's end.
-    let CheckoutSnapshot { before, untracked } = snapshot_with_untracked(cwd)?;
-    let (saved, links) = save_checkpoint_copies(&at.base, &before, &untracked, dir, turn_copy_name)?;
-    Ok(TurnStart { head, heads, before, saved, links, changed: None, stamped: true })
+    let snapshot = snapshot_files(&at, cancel)?;
+    let baseline_before = snapshot.before.clone();
+    Ok(Some(TurnSnapshot { head, heads, snapshot, missing: BTreeSet::new(), linked: BTreeSet::new(), baseline_before }))
+}
+
+/// Writes baseline copies into `baseline_dir` once and hard-links them into `turn_dir`.
+pub(crate) fn save_initial_checkpoint(
+    snap: &TurnSnapshot,
+    baseline_dir: &Path,
+    turn_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> IdeResult<InitialCheckpoint> {
+    let Some(base) = snap.snapshot.base.as_deref().filter(|_| !snap.snapshot.before.is_empty()) else {
+        return Ok(InitialCheckpoint {
+            before: snap.baseline_before.clone(),
+            saved_baseline: false,
+            turn: TurnStart {
+                head: snap.head.clone(),
+                heads: snap.heads.clone(),
+                before: snap.snapshot.before.clone(),
+                saved: BTreeSet::new(),
+                links: BTreeSet::new(),
+                missing: snap.missing.clone(),
+                linked: snap.linked.clone(),
+                changed: None,
+                stamped: true,
+            },
+        });
+    };
+    let (saved, links) = save_checkpoint_copies_cancellable(
+        base,
+        &snap.snapshot.before,
+        &snap.snapshot.untracked,
+        baseline_dir,
+        |rel, _, _| saved_name(rel),
+        cancel,
+    )?;
+    let (turn_saved, turn_links) =
+        mirror_checkpoint_copies(baseline_dir, turn_dir, &snap.snapshot.before, &saved, &links, cancel)?;
+    Ok(InitialCheckpoint {
+        before: snap.baseline_before.clone(),
+        saved_baseline: !saved.is_empty(),
+        turn: TurnStart {
+            head: snap.head.clone(),
+            heads: snap.heads.clone(),
+            before: snap.snapshot.before.clone(),
+            saved: turn_saved,
+            links: turn_links,
+            missing: snap.missing.clone(),
+            linked: snap.linked.clone(),
+            changed: None,
+            stamped: true,
+        },
+    })
+}
+
+/// Records the checkout at `cwd` as a turn starts, with copies of its changed files in `dir`.
+/// A copy an earlier turn saved of a file unchanged since is used rather than made again, so
+/// starting a turn copies little more than what the turn before it changed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn start_turn(cwd: &Path, dir: &Path) -> IdeResult<TurnStart> {
+    start_turn_cancellable(cwd, dir, None)
+}
+
+pub(crate) fn start_turn_cancellable(
+    cwd: &Path,
+    dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> IdeResult<TurnStart> {
+    let Some(snap) = capture_turn_snapshot(cwd, cancel)? else {
+        return Ok(TurnStart { stamped: true, ..Default::default() });
+    };
+    let base = snap.snapshot.base.as_deref().unwrap_or(cwd);
+    let (saved, links) = save_checkpoint_copies_cancellable(
+        base,
+        &snap.snapshot.before,
+        &snap.snapshot.untracked,
+        dir,
+        turn_copy_name,
+        cancel,
+    )?;
+    Ok(TurnStart {
+        head: snap.head,
+        heads: snap.heads,
+        before: snap.snapshot.before,
+        saved,
+        links,
+        missing: BTreeSet::new(),
+        linked: BTreeSet::new(),
+        changed: None,
+        stamped: true,
+    })
 }
 
 /// Removes the copies in `dir` that none of `turns` uses any more.
@@ -2215,6 +2514,9 @@ pub(crate) struct PutBack {
     pub path: PathBuf,
     /// `None`: there was no file.
     pub content: Option<Entry>,
+    /// There was no file and nothing scheduled (`svn`): if reverting a folder brings it back,
+    /// it is not scheduled for deletion.
+    pub missing: bool,
 }
 
 /// The files among `rels` that differ from how they were as the turn `start` began, with what
@@ -2239,7 +2541,7 @@ pub(crate) fn rewind(cwd: &Path, start: &TurnStart, dir: &Path, rels: &BTreeSet<
         if !case_collision && on_disk(&path, rel).is_some_and(|now| now == then) {
             continue;
         }
-        out.push(PutBack { rel: rel.clone(), native: PathBuf::from(rel), path, content: then });
+        out.push(PutBack { rel: rel.clone(), native: PathBuf::from(rel), path, content: then, missing: false });
     }
     check_links(&out)?;
     Ok(out)
@@ -2279,10 +2581,14 @@ pub(crate) fn put_back(
 /// The files that changed in `cwd` since the turn `start` began: in the working tree (as
 /// `changed_between` sees them), and in the commits made since.
 pub(crate) fn changed_in_turn(cwd: &Path, start: &TurnStart) -> IdeResult<(Vec<String>, BTreeSet<String>)> {
-    let end = snapshot(cwd)?;
+    let Some(at) = TurnRepos::of(cwd)? else {
+        let worktree = changed_between(&start.before, &BTreeMap::new());
+        let all = worktree.iter().cloned().collect();
+        return Ok((worktree, all));
+    };
+    let end = snapshot_files(&at, None)?.before;
     let worktree = changed_between(&start.before, &end);
     let mut all: BTreeSet<String> = worktree.iter().cloned().collect();
-    let Some(at) = TurnRepos::of(cwd)? else { return Ok((worktree, all)) };
     for repo in &at.repos {
         let (Some(from), Some(to)) = (at.head_then(start, repo), repo.head()?.1) else { continue };
         if from == to {
@@ -2301,26 +2607,33 @@ pub(crate) fn changed_in_turn(cwd: &Path, start: &TurnStart) -> IdeResult<(Vec<S
 
 /// The entry of `rel` as the turn `start` began (`None`: no file), its copies in `dir`.
 fn at_turn_start(at: &TurnRepos, rel: &str, start: &TurnStart, dir: &Path) -> IdeResult<Option<Entry>> {
+    if let Some(entry) = saved_at_turn_start(rel, start, dir)? {
+        return Ok(entry);
+    }
+    let path = at.base.join(rel);
+    match at.owner(&path).and_then(|repo| Some((repo, at.head_then(start, repo)?))) {
+        Some((repo, head)) => at_rev(repo, &path, head),
+        None => Ok(None),
+    }
+}
+
+/// The entry of `rel` as the turn `start` began, when it was changed then (`Some(None)`: there
+/// was no file). `None` when it was unchanged, as committed.
+pub(crate) fn saved_at_turn_start(rel: &str, start: &TurnStart, dir: &Path) -> IdeResult<Option<Option<Entry>>> {
     match start.before.get(rel) {
-        Some(None) => Ok(None),
+        Some(None) => Ok(Some(None)),
         Some(Some(_)) => match start.saved_copy(rel, dir) {
-            Some(entry) => Ok(Some(entry)),
+            Some(entry) => Ok(Some(Some(entry))),
             None => Err(IdeError::invalid(format!(
-                "{rel} had changes when the turn started that weren't saved; roll it back in Git instead"
+                "{rel} had changes when the turn started that weren't saved; roll it back in the Commit view instead"
             ))),
         },
-        None => {
-            let path = at.base.join(rel);
-            match at.owner(&path).and_then(|repo| Some((repo, at.head_then(start, repo)?))) {
-                Some((repo, head)) => at_rev(repo, &path, head),
-                None => Ok(None),
-            }
-        }
+        None => Ok(None),
     }
 }
 
 /// Added and removed lines from `old` to `new`; none for binary content.
-fn line_stats(old: Option<&[u8]>, new: Option<&[u8]>) -> (u32, u32) {
+pub(crate) fn line_stats(old: Option<&[u8]>, new: Option<&[u8]>) -> (u32, u32) {
     if [old, new].iter().flatten().any(|b| b.contains(&0)) {
         return (0, 0);
     }
@@ -2328,6 +2641,66 @@ fn line_stats(old: Option<&[u8]>, new: Option<&[u8]>) -> (u32, u32) {
     ide_vcs::diff_hunks(&text(old), &text(new))
         .iter()
         .fold((0, 0), |(added, removed), h| (added + h.lines, removed + h.old_lines))
+}
+
+/// Only text files small enough to preview. A generator can write thousands of files.
+pub(crate) fn turn_previews(
+    cwd: &Path,
+    wc: Option<&dyn ide_vcs::Backend>,
+    start: &TurnStart,
+    dir: &Path,
+    changed: &BTreeSet<String>,
+    reported: &BTreeSet<PathBuf>,
+    previous: &[PathBuf],
+) -> IdeResult<Vec<crate::AgentToolDiff>> {
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let collect = |base: &Path, then: &dyn Fn(&str) -> IdeResult<Option<Entry>>| {
+        const LIMIT: u64 = 512 * 1024;
+        let mut budget = crate::tool_diff::PreviewBudget::default();
+        let mut out = Vec::new();
+        // Spend the bounded preview budget on existing cards first, even when new files sort earlier.
+        let kept: Vec<_> = previous.iter().filter_map(|path| changed.get(&rel_in(base, path).ok()?)).collect();
+        let new = changed.iter().filter(|rel| !kept.contains(rel));
+        for rel in kept.iter().copied().chain(new).take(64) {
+            let path = base.join(rel);
+            if reported.contains(&normalize_path_key(path.clone())) || under_link(&path, Path::new(rel)) {
+                continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && meta.len() <= LIMIT => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => continue,
+            }
+            let Some(now) = on_disk(&path, rel) else { continue };
+            let Ok(before) = then(rel) else { continue };
+            if now == before
+                || [before.as_ref(), now.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e.link || e.bytes.len() as u64 > LIMIT || e.bytes.contains(&0))
+            {
+                continue;
+            }
+            let text = |e: Option<Entry>| String::from_utf8(e.unwrap_or_default().bytes);
+            let (Ok(old), Ok(new)) = (text(before), text(now)) else { continue };
+            let diff = budget.preview(IpcPath(path), &old, &new, "", true);
+            let Some(preview) = &diff.preview else { continue };
+            let full = preview.truncated;
+            out.push(diff);
+            if full || out.len() == 4 {
+                break;
+            }
+        }
+        out
+    };
+    if let Some(wc) = wc {
+        let then = crate::backend_changes::turn_reader(wc, start, dir)?;
+        return Ok(collect(wc.root(), &then));
+    }
+    let Some(at) = TurnRepos::of(cwd)? else { return Ok(Vec::new()) };
+    Ok(collect(&at.base, &|rel| at_turn_start(&at, rel, start, dir)))
 }
 
 /// The files among `changed` that differ from how they were as the turn `start` began.
@@ -2338,12 +2711,27 @@ pub(crate) fn turn_changes(
     changed: &BTreeSet<String>,
 ) -> IdeResult<Vec<AgentChange>> {
     let Some(at) = TurnRepos::of(cwd)? else { return Ok(Vec::new()) };
+    let mut out = compare_turn(&at.base, changed, |rel| at_turn_start(&at, rel, start, dir));
+    if at.nested {
+        for change in &mut out {
+            change.repo = at.owner(&change.path.0).map(|r| IpcPath(r.root().to_path_buf()));
+        }
+    }
+    Ok(out)
+}
+
+/// The files among `changed`, named from `base`, that differ from what `then` says they were.
+pub(crate) fn compare_turn(
+    base: &Path,
+    changed: &BTreeSet<String>,
+    then: impl Fn(&str) -> IdeResult<Option<Entry>>,
+) -> Vec<AgentChange> {
     let mut out = Vec::new();
     for rel in changed {
-        let path = at.base.join(rel);
+        let path = base.join(rel);
         // A folder (a submodule, say) or a file that can't be read has nothing to compare.
         let Some(now) = on_disk(&path, rel) else { continue };
-        let (kind, (added, removed)) = match at_turn_start(&at, rel, start, dir) {
+        let (kind, (added, removed)) = match then(rel) {
             Ok(then) if then == now => continue,
             Ok(then) => {
                 let kind = match (&then, &now) {
@@ -2363,11 +2751,11 @@ pub(crate) fn turn_changes(
             added,
             removed,
             old_path: None,
-            repo: at.nested.then(|| at.owner(&path).map(|r| IpcPath(r.root().to_path_buf()))).flatten(),
+            repo: None,
             path: IpcPath(path),
         });
     }
-    Ok(out)
+    out
 }
 
 /// The text of `path` as the turn `start` began, `None` when there was no file.
@@ -2380,15 +2768,20 @@ pub(crate) fn turn_text(cwd: &Path, path: &Path, start: &TurnStart, dir: &Path) 
         return file_at(cwd, path, head);
     }
     let Some(Entry { bytes, .. }) = at_turn_start(&at, &rel, start, dir)? else { return Ok(None) };
+    Ok(Some(decode(path, &bytes)))
+}
+
+/// An older version of the file at `path` as text, in the encoding the file has now.
+pub(crate) fn decode(path: &Path, bytes: &[u8]) -> String {
     let encoding = match ide_vfs::load_text(path) {
         Ok(loaded) => encoding_rs::Encoding::for_label(loaded.encoding.as_bytes()).unwrap_or(encoding_rs::UTF_8),
-        Err(_) => ide_vfs::detect_encoding(&bytes, None),
+        Err(_) => ide_vfs::detect_encoding(bytes, None),
     };
-    Ok(Some(encoding.decode(&bytes).0.into_owned()))
+    encoding.decode(bytes).0.into_owned()
 }
 
 /// `path` relative to the repository at `root`, with `/` separators.
-fn rel_in(root: &Path, path: &Path) -> IdeResult<String> {
+pub(crate) fn rel_in(root: &Path, path: &Path) -> IdeResult<String> {
     let rel = path
         .strip_prefix(root)
         .map(Path::to_path_buf)
@@ -2473,7 +2866,7 @@ mod tests {
     use super::*;
 
     fn put(path: &Path, native: &Path, rel: &str, content: Option<Entry>) -> IdeResult<()> {
-        let item = PutBack { path: path.into(), native: native.into(), rel: rel.into(), content };
+        let item = PutBack { path: path.into(), native: native.into(), rel: rel.into(), content, missing: false };
         put_back(vec![item], &BTreeMap::new(), None)?;
         Ok(())
     }
@@ -3731,8 +4124,13 @@ mod tests {
             std::fs::create_dir(&repo).unwrap();
             std::fs::create_dir(&outside).unwrap();
             symlink(&repo, &alias).unwrap();
-            let item =
-                PutBack { rel: "f".into(), native: "f".into(), path: alias.join("f"), content: Some(Entry::default()) };
+            let item = PutBack {
+                rel: "f".into(),
+                native: "f".into(),
+                path: alias.join("f"),
+                content: Some(Entry::default()),
+                missing: false,
+            };
             let root = checkout_root(std::slice::from_ref(&item)).unwrap();
             let anchor = open_dir(None, &root).unwrap();
             std::fs::remove_file(&alias).unwrap();
@@ -3893,6 +4291,7 @@ mod tests {
                 native: PathBuf::from(rel),
                 path: root.join(rel),
                 content,
+                missing: false,
             };
             let kept = Some(Entry { link: false, bytes: b"kept".to_vec(), ..Default::default() });
             let plan = vec![file("sub", None), file("sub/a/c.txt", kept.clone())];

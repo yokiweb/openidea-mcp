@@ -185,6 +185,25 @@ describe("catalog", () => {
     expect(c("提取为局部变量", "refactor.extract")).toBeNull();
   });
 
+  it.each([
+    ["提取为局部变量", "extract_variable", "extractVariable"],
+    ["提取为常量", "extract_constant", "extractConstant"],
+    ["提取为字段", "extract_field", "extractField"],
+    ["提取为方法", "extract_method", "extractMethod"],
+    ["引入形参 `text`", "introduce_parameter", "extractParameter"],
+  ])("maps java-analyzer's %s with a bare extract kind by its resolve id", (title, id, expected) => {
+    expect(classifyAction({ title, kind: "refactor.extract", data: { id } })).toBe(expected);
+  });
+
+  it("ignores unknown ids and preserves more specific kinds", () => {
+    const data = { id: "extract_constant" };
+    expect(classifyAction({ title: "Fix", kind: "quickfix", data })).toBeNull();
+    expect(classifyAction({ title: "Extract", kind: "refactor.extract.variable", data })).toBe("extractVariable");
+    expect(classifyAction({ title: "Extract method", kind: "refactor.extract", data: { id: 1 } })).toBe(
+      "extractMethod",
+    );
+  });
+
   it("knows which kinds an advertised list can produce", () => {
     expect(kindAdvertised(null, "refactor.move")).toBe(true);
     expect(kindAdvertised(["quickfix", "refactor.extract"], "refactor.move")).toBe(false);
@@ -392,7 +411,16 @@ describe("Refactor menu actions", () => {
       await runRefactoring(py, "move");
       await runRefactoring(editor(), "extractMethod");
       query = answer([action("Extract method", "refactor.extract")]);
-      await runRefactoring(editor("total = price * 2", "python"), "extractMethod");
+      const supported = editor("total = price * 2", "python");
+      onApply = () =>
+        supported.dispatch({
+          changes: {
+            from: 0,
+            to: supported.state.doc.length,
+            insert: "def double(price): return price * 2\ntotal = double(price)",
+          },
+        });
+      await runRefactoring(supported, "extractMethod");
       expect(prompt).not.toHaveBeenCalled();
     } finally {
       dispose();
@@ -405,6 +433,22 @@ describe("Refactor menu actions", () => {
     await runRefactoring(v, "extractVariable");
     expect(introduceFallback).toHaveBeenCalledWith(v, "variable", "notReady");
     expect(showHint).not.toHaveBeenCalled();
+  });
+
+  it("resolves the localized Java constant action for the selected string literal", async () => {
+    const text = 'return indicator.getProjectId() + "|" + indicator.getPackageId();';
+    const v = editor(text, "java");
+    const from = text.indexOf('"|"');
+    v.dispatch({ selection: { anchor: from, head: from + 3 } });
+    const lazy = (title: string, id: string) =>
+      ({ ...action(title, "refactor.extract"), data: { id, label: title } }) as unknown as CodeAction;
+    const constant = lazy("提取为常量", "extract_constant");
+    query = answer([lazy("提取为局部变量", "extract_variable"), constant]);
+    onApply = () => v.dispatch({ changes: { from, to: from + 3, insert: "EXTRACTED" } });
+    await runRefactoring(v, "extractConstant");
+    expect(lspResolveCodeAction).toHaveBeenCalledWith(1, constant);
+    expect(lspExecuteCodeAction).toHaveBeenCalledOnce();
+    expect(introduceFallback).not.toHaveBeenCalled();
   });
 
   it("Introduce Variable builds the variable itself when the server offers only Extract constant", async () => {
@@ -489,8 +533,14 @@ describe("Refactor menu actions", () => {
     expect(inplaceSession(v.state)!.oldName).toBe("NewType");
 
     lspResolveCodeAction.mockClear();
-    onApply = null;
     const w = editor(text, "typescriptreact");
+    onApply = () =>
+      w.dispatch({
+        changes: [
+          { from: 0, insert: "interface NewInterface { a: string }\n\n" },
+          { from: text.indexOf(literal), to: text.indexOf(literal) + literal.length, insert: "NewInterface" },
+        ],
+      });
     w.dispatch({ selection: { anchor: text.indexOf(literal), head: text.indexOf(literal) + literal.length } });
     await runRefactoring(w, "extractInterface");
     expect(lspResolveCodeAction.mock.calls[0]![1].title).toBe("Extract to interface");

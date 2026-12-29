@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunInfo } from "@/platform/ipc";
 
 const ipc = vi.hoisted(() => ({
+  cachesLocalDataInfo: vi.fn(async () => ({ status: "ok" as const, data: { current: "/local" } })),
   fsReadRange: vi.fn(),
   runList: vi.fn(async () => [] as RunInfo[]),
   runStop: vi.fn(async () => ({ status: "ok" as const, data: null })),
@@ -12,7 +13,7 @@ vi.mock("@/platform/ipc", async (importOriginal) => ({
   commands: ipc,
 }));
 vi.mock("@tauri-apps/api/path", () => ({
-  appLocalDataDir: async () => "/local",
+  appLocalDataDir: async () => "/os-default",
   join: async (...parts: string[]) => parts.join("/"),
 }));
 

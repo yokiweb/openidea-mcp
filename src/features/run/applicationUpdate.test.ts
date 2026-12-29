@@ -183,7 +183,7 @@ const boot = {
 describe("Spring Boot application updates", () => {
   it("processes resources and publishes them to the resolved runtime output", async () => {
     await updateTomcat(boot, "resources");
-    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "noBuild", 1, expect.anything());
+    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "noBuild", 1, true, expect.anything());
     expect(mocks.runBuild).toHaveBeenCalledWith({ id: "build" });
     expect(mocks.publish).toHaveBeenCalledWith(boot.config, ["/p/app/bin/main"], "a.Main");
     expect(mocks.update).not.toHaveBeenCalled();
@@ -191,7 +191,7 @@ describe("Spring Boot application updates", () => {
   });
   it("compiles and invokes the existing scoped HotSwap action in debug", async () => {
     await updateTomcat(boot, "classes");
-    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "make", 1, expect.anything());
+    expect(mocks.resolve).toHaveBeenCalledWith("app", false, true, "make", 1, true, expect.anything());
     expect(mocks.action).toHaveBeenCalledWith("debug.reloadChangedClasses", {
       configId: "boot",
       built: true,
@@ -266,6 +266,16 @@ describe("Spring Boot application updates", () => {
       "Update classes and resources",
       "Restart",
     ]);
+  });
+  it("opens the chooser under the button that asked, or in the middle of the window from the action (#11279)", () => {
+    mocks.state.sessions = [boot];
+    const button = document.createElement("button");
+    button.getBoundingClientRect = () => ({ left: 640, bottom: 512 }) as DOMRect;
+    showApplicationUpdate(boot.id, button);
+    expect(mocks.menu.mock.calls[0]![0]).toEqual({ x: 640, y: 512 });
+    expect(mocks.menu.mock.calls[0]![2]).toEqual({ owner: button });
+    showApplicationUpdate(boot.id);
+    expect(mocks.menu.mock.calls[1]![0]).toBe("center");
   });
   it("uses current saved policies and defaults deactivation to doing nothing", async () => {
     mocks.state.sessions = [boot];

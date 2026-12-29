@@ -6,7 +6,7 @@ use crate::point::{Disposable, ExtensionPoint, Package, Placement, Prepared};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -277,11 +277,6 @@ impl ExtensionRegistry {
                         set.capabilities.push(cap.clone());
                     }
                 }
-                for f in &prepared.files {
-                    if !set.files.contains(f) {
-                        set.files.push(f.clone());
-                    }
-                }
                 set.items.push((point.id().to_owned(), prepared));
             }
         }
@@ -292,12 +287,15 @@ impl ExtensionRegistry {
             let prepared = point
                 .prepare(pkg, toml::Value::Table(Default::default()))
                 .map_err(|e| format!("{LOCALES_DIR}: {}", strip_prefix(&e, LOCALES_POINT)))?;
-            for f in &prepared.files {
-                if !set.files.contains(f) {
-                    set.files.push(f.clone());
+            set.items.push((point.id().to_owned(), prepared));
+        }
+        let mut seen = HashSet::new();
+        for (_, item) in &set.items {
+            for file in &item.files {
+                if seen.insert(file) {
+                    set.files.push(file.clone());
                 }
             }
-            set.items.push((point.id().to_owned(), prepared));
         }
         Ok(set)
     }
@@ -459,6 +457,24 @@ mod tests {
         assert_eq!(reg.contributions("p").len(), 3);
         assert!(reg.dispose_plugin("p"));
         assert!(live.lock().is_empty());
+    }
+
+    #[test]
+    fn referenced_files_keep_first_occurrence_across_points() {
+        let (reg, _) = setup();
+        let package = pkg(r#"
+            [[contributes.others]]
+            name = "first"
+            file = "z.svg"
+            [[contributes.things]]
+            name = "second"
+            file = "a.svg"
+            [[contributes.things]]
+            name = "third"
+            file = "z.svg"
+        "#);
+        let set = reg.prepare(&package).unwrap();
+        assert_eq!(set.files, [PathBuf::from("z.svg"), PathBuf::from("a.svg")]);
     }
 
     #[test]

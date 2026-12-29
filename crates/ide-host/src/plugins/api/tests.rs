@@ -1,5 +1,8 @@
 use super::*;
 
+/// A plugin event and the window it was sent to.
+type WindowEvent = (Option<String>, PluginEvent);
+
 #[test]
 fn terminal_directories_stay_inside_the_project() {
     let tmp = tempfile::tempdir().unwrap();
@@ -38,6 +41,7 @@ fn api_with_version(dir: &Path, pins: Arc<RwLock<HashMap<(String, String), Progr
         dir.join(".data"),
         pins,
         ide_extension::UiStore::new(),
+        Arc::default(),
         Arc::default(),
         Arc::new(ide_extension::ExtensionRegistry::new()),
     );
@@ -220,6 +224,25 @@ fn storage_and_secrets_refuse_symlinked_private_directories() {
     std::os::unix::fs::symlink(&outside, secrets.dir.join("acme.lint")).unwrap();
     assert!(secrets.set("acme.lint", "key", Some("value")).is_err());
     assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn project_writes_recheck_long_native_paths_after_creating_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let api = api(&root, Arc::default());
+    // Cross the verbatim threshold first with the filename, then with the parent itself.
+    let long_file = format!("archive/{}/{}.json", "d".repeat(120), "f".repeat(130));
+    let long_parent = format!("{}record.json", "cached-record/".repeat(21));
+    for relative in [long_file, long_parent] {
+        let first = ide_plugin::resolve_writable_in_root(&root, &relative).unwrap();
+        std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+        api.write_text_file(&first, "first").unwrap();
+        let existing = ide_plugin::resolve_writable_in_root(&root, &relative).unwrap();
+        api.write_text_file(&existing, "updated").unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "updated");
+    }
 }
 
 #[cfg(windows)]
@@ -653,6 +676,44 @@ fn process_parent_exit_closes_descendant_pipes() {
     assert_eq!(out.stdout.trim(), "done");
     assert_eq!(api.process(id).unwrap().state.lock().readers, 0);
     api.release_process(id);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_process_returns_output_when_descendant_holds_pipe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = shell_api(tmp.path());
+    let pid_file = tmp.path().join("descendant.pid");
+    let helper = tmp.path().join("hold.py");
+    std::fs::write(
+        &helper,
+        "import os, sys, time\n\
+         pid = os.fork()\n\
+         if pid == 0:\n\
+         \tos.setsid()\n\
+         \topen(sys.argv[1], 'w').write(str(os.getpid()))\n\
+         \ttime.sleep(20)\n\
+         \tos._exit(0)\n\
+         print('done', flush=True)\n",
+    )
+    .unwrap();
+    let script = format!("python3 {} {}", helper.display(), pid_file.display());
+    let token = CancellationToken::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(api.run_process(shell(&script), None, None, &token, Duration::from_secs(2)));
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(4));
+    if let Ok(pid) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = pid.trim().parse::<i32>()
+    {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    let out = outcome.expect("run_process hung after the child exited while a descendant held the pipe").unwrap();
+    assert_eq!(out.status, Some(0));
+    assert_eq!(out.stdout.trim(), "done");
+    assert!(started.elapsed() < Duration::from_secs(4));
 }
 
 #[cfg(unix)]
@@ -1282,6 +1343,7 @@ mod workbench_tests {
             Arc::default(),
             ide_extension::UiStore::new(),
             Arc::default(),
+            Arc::default(),
             Arc::new(ide_extension::ExtensionRegistry::new()),
         );
         *shared.workspace.write() =
@@ -1337,6 +1399,7 @@ mod workbench_tests {
             markdown_hover: None,
             colors: None,
             actions: vec![],
+            label: None,
         };
         api.decorations(Some(&path), "set", vec![item("highlight"), item("unknown")]).unwrap();
         assert_eq!(api.shared.decoration_sets()["test"][0].items.len(), 1);
@@ -1368,6 +1431,18 @@ mod workbench_tests {
             assert!(matches!(err, HostError::Invalid(ref m) if m.contains("#rrggbb")), "{bad}: {err}");
         }
         api.decorations(None, "styled", vec![]).unwrap();
+        // Inline labels (API 1.25) need no style, and their text is short and on one line.
+        let label = |text: &str| ide_plugin::Decoration { label: Some(text.into()), ..item("") };
+        api.decorations(Some(&path), "labels", vec![label("a"), label("界;")]).unwrap();
+        let labels = api.shared.decoration_sets()["test"].iter().find(|s| s.set_id == "labels").unwrap().items.clone();
+        assert_eq!(labels.len(), 2);
+        for bad in ["", " ", "123456789", "a\nb", "a\tb", "a\u{2028}b", "a\u{2029}b"] {
+            let err = api.decorations(Some(&path), "labels", vec![label(bad)]).unwrap_err();
+            assert!(matches!(err, HostError::Invalid(ref m) if m.contains("label")), "{bad:?}: {err}");
+        }
+        api.decorations(None, "labels", vec![]).unwrap();
+        // Items without a label serialize as before, so sets near the 4 MiB bound still fit.
+        assert!(!serde_json::to_string(&item("highlight")).unwrap().contains("label"));
         // Decorations follow the file: a path outside the open project is accepted too.
         api.decorations(Some(&root.join("../outside.txt")), "set", vec![]).unwrap();
         assert_eq!(api.shared.decoration_sets()["test"].len(), 2);
@@ -1816,4 +1891,153 @@ fn plugin_vcs_remotes_child() {
     assert_eq!(api.vcs_remotes(&root).unwrap(), [("origin".into(), "https://example.com/repo.git".into())]);
     assert_eq!(project_marker.exists(), trust == "true", "the project's Git ran");
     assert_eq!(global_marker.exists(), trust == "global", "the global Git ran");
+}
+
+#[test]
+fn refresh_run_configurations_enforces_api_trust_dev_root_markers_and_throttling() {
+    use parking_lot::Mutex;
+
+    struct Workspace {
+        projects: Vec<(PathBuf, bool)>,
+        windows: HashMap<PathBuf, Vec<String>>,
+        invalidated: Mutex<Vec<PathBuf>>,
+    }
+    impl PluginWorkspace for Workspace {
+        fn projects(&self) -> Vec<PathBuf> {
+            self.projects.iter().map(|(root, _)| root.clone()).collect()
+        }
+        fn buffer_text(&self, _: &Path) -> Option<String> {
+            None
+        }
+        fn document(&self, _: &Path) -> Option<(u64, String)> {
+            None
+        }
+        fn apply_edits(&self, _: &Path, _: u64, _: &[TextEdit], _: bool) -> Result<u64, HostError> {
+            Err(HostError::Stale)
+        }
+        fn trusted(&self, root: &Path) -> bool {
+            self.projects.iter().any(|(r, t)| r == root && *t)
+        }
+        fn open_project_roots(&self) -> Vec<PathBuf> {
+            self.projects.iter().filter(|(_, t)| *t).map(|(r, _)| r.clone()).collect()
+        }
+        fn invalidate_run_configs(&self, root: &Path) {
+            self.invalidated.lock().push(root.to_path_buf());
+        }
+        fn project_of(&self, client: &str) -> Option<PathBuf> {
+            match client {
+                "trusted" => Some(self.projects[0].0.clone()),
+                "untrusted" => Some(self.projects[1].0.clone()),
+                "other" => Some(self.projects[2].0.clone()),
+                _ => None,
+            }
+        }
+        fn project_windows(&self, root: &Path) -> Vec<String> {
+            self.windows.get(root).cloned().unwrap_or_default()
+        }
+        fn publish_diagnostics(&self, _: &str, _: &Path, _: Vec<ide_core::Diagnostic>) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let trusted_matching = tmp.path().join("trusted-matching");
+    let untrusted = tmp.path().join("untrusted");
+    let trusted_other = tmp.path().join("trusted-other");
+    std::fs::create_dir_all(&trusted_matching).unwrap();
+    std::fs::create_dir_all(&untrusted).unwrap();
+    std::fs::create_dir_all(&trusted_other).unwrap();
+    std::fs::write(trusted_matching.join("Taskfile.yml"), "version: '3'\n").unwrap();
+    std::fs::write(untrusted.join("Taskfile.yml"), "version: '3'\n").unwrap();
+
+    let events: Arc<Mutex<Vec<WindowEvent>>> = Arc::default();
+    let sink: Arc<dyn PluginEventSink> = {
+        let events = events.clone();
+        Arc::new(move |window: Option<&str>, event: PluginEvent| {
+            events.lock().push((window.map(str::to_owned), event));
+        })
+    };
+
+    // API < 1.24 is rejected.
+    let mut old_api = api_with_version(tmp.path(), Arc::default(), "1.23");
+    Arc::get_mut(&mut old_api.shared).unwrap().sink = sink.clone();
+    assert!(matches!(old_api.refresh_run_configurations(Some("trusted"), None, None), Err(HostError::Invalid(_))));
+
+    let mut api = api_with_version(tmp.path(), Arc::default(), "1.24");
+    Arc::get_mut(&mut api.shared).unwrap().sink = sink;
+    let ws = Arc::new(Workspace {
+        projects: vec![(trusted_matching.clone(), true), (untrusted.clone(), false), (trusted_other.clone(), true)],
+        windows: HashMap::from([
+            (trusted_matching.clone(), vec!["trusted".into()]),
+            (trusted_other.clone(), vec!["other".into()]),
+        ]),
+        invalidated: Mutex::default(),
+    });
+    *api.shared.workspace.write() = Some(ws.clone());
+
+    // Missing [[contributes.runConfigurations]] declaration.
+    assert!(matches!(api.refresh_run_configurations(Some("trusted"), None, None), Err(HostError::Invalid(_))));
+    assert!(events.lock().is_empty());
+
+    let _disposable = api.shared.ui.insert(ide_extension::UiContribution {
+        plugin_id: api.id().into(),
+        point: "runConfigurations".into(),
+        key: "task".into(),
+        decl: serde_json::json!({ "code": true, "files": ["Taskfile.yml"] }),
+    });
+
+    // No project in invoking window -> Invalid.
+    assert!(matches!(api.refresh_run_configurations(Some("missing"), None, None), Err(HostError::Invalid(_))));
+
+    // Untrusted checks across windowed, explicit project, and invocation_root.
+    assert!(matches!(api.refresh_run_configurations(Some("untrusted"), None, None), Err(HostError::Denied(_))));
+    assert!(matches!(api.refresh_run_configurations(None, Some(&untrusted), None), Err(HostError::Denied(_))));
+    assert!(matches!(api.refresh_run_configurations(None, None, Some(&untrusted)), Err(HostError::Denied(_))));
+    assert!(events.lock().is_empty());
+    assert!(ws.invalidated.lock().is_empty());
+
+    // Window in unrelated project without marker or cached entries does not rescan.
+    api.refresh_run_configurations(Some("other"), None, None).unwrap();
+    assert!(events.lock().is_empty());
+    assert!(ws.invalidated.lock().is_empty());
+
+    // Matching project invalidates once and emits window-scoped event; rapid repeats coalesce.
+    api.refresh_run_configurations(Some("trusted"), None, None).unwrap();
+    api.refresh_run_configurations(Some("trusted"), None, None).unwrap();
+    assert_eq!(*ws.invalidated.lock(), vec![trusted_matching.clone()]);
+    assert!(matches!(
+        events.lock().as_slice(),
+        [(Some(win), PluginEvent::RunConfigurationsChanged { plugin_id, root })]
+            if win == "trusted" && plugin_id == api.id() && root.0 == to_ipc(&trusted_matching)
+    ));
+
+    // Clear cooldown and test windowless broadcast + explicit project + marker deletion while cached.
+    api.shared.clear_plugin(api.id(), false);
+    ws.invalidated.lock().clear();
+    events.lock().clear();
+    api.refresh_run_configurations(None, None, None).unwrap();
+    assert_eq!(*ws.invalidated.lock(), vec![trusted_matching.clone()]);
+    assert_eq!(events.lock().len(), 1);
+
+    // Marker deleted while cached entries still exist -> STILL refreshes so stale entries are evicted.
+    api.shared.clear_plugin(api.id(), false);
+    ws.invalidated.lock().clear();
+    events.lock().clear();
+    std::fs::remove_file(trusted_matching.join("Taskfile.yml")).unwrap();
+    api.shared.run_configurations.write().insert((api.id().to_owned(), trusted_matching.clone()), vec![]);
+    api.refresh_run_configurations(None, Some(&trusted_matching), None).unwrap();
+    assert_eq!(*ws.invalidated.lock(), vec![trusted_matching.clone()]);
+    assert_eq!(events.lock().len(), 1);
+
+    // Project-local dev_root cannot refresh another project.
+    api.shared.clear_plugin(api.id(), false);
+    ws.invalidated.lock().clear();
+    events.lock().clear();
+    std::fs::write(trusted_matching.join("Taskfile.yml"), "version: '3'\n").unwrap();
+    std::fs::write(trusted_other.join("Taskfile.yml"), "version: '3'\n").unwrap();
+    api.shared.dev_roots.write().insert(api.id().to_owned(), trusted_matching.clone());
+    assert!(matches!(api.refresh_run_configurations(Some("other"), None, None), Err(HostError::Denied(_))));
+    assert!(matches!(api.refresh_run_configurations(None, Some(&trusted_other), None), Err(HostError::Denied(_))));
+    api.refresh_run_configurations(None, None, None).unwrap();
+    assert_eq!(*ws.invalidated.lock(), vec![trusted_matching.clone()]);
 }

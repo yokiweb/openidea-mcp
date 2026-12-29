@@ -82,6 +82,7 @@ async fn resolve_java_command(host: &Host, window: &str, config: &RunConfig) -> 
             false,
             ide_run::BuildPolicy::default(),
             request,
+            config.kind == "spring-boot" && !test && config.args.iter().any(|a| a == "${classpath}"),
             // 构建事件不流式回传 MCP 客户端；此处只需要解析出的 classpath。
             crate::ops::Channel::new(|_| {}),
         )

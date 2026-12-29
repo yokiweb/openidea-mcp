@@ -6,7 +6,7 @@ import { executeAction } from "@/platform/actions";
 import { editorPrefs } from "@/platform/editorSettings";
 import { monoFontFamily } from "@/platform/fonts";
 import { isImeKey } from "@/platform/ime";
-import { formatBinding, hostBinding } from "@/platform/keymap";
+import { formatBinding, hostBinding, shortcutLabel } from "@/platform/keymap";
 import { basename, useProject } from "@/platform/project";
 import { call, commands, isTauri, type Scope, type Variable } from "@/platform/ipc";
 import {
@@ -105,6 +105,8 @@ const MORE_ITEMS: MenuItem[] = [
   { kind: "action", action: "debug.resetFrame", icon: "reset-frame" },
   { kind: "separator" },
   { kind: "action", action: "debug.dumpThreads", icon: "thread-dump" },
+  { kind: "action", action: "debug.dotnetCounters", icon: "counters" },
+  { kind: "action", action: "debug.dotnetHeapSnapshot", icon: "heap-snapshot" },
 ];
 
 function MoreActions() {
@@ -627,7 +629,7 @@ function FramesPane({ session }: { session: DebugSession }) {
                 showContextMenu(e, [
                   {
                     label: "Jump to Source",
-                    shortcut: "F4",
+                    shortcut: shortcutLabel("debug.jumpToSource", "F4"),
                     disabled: !item.frame.path,
                     run: () => void revealFrame(item.frame, true),
                   },
@@ -753,6 +755,8 @@ function VariablesPane({ session }: { session: DebugSession }) {
     };
   }, [session.id, frame, generation]);
 
+  // Rows are matched by expression, so Move Watch Up / Down doesn't evaluate them again (a watch can have side effects).
+  const watchSet = useMemo(() => JSON.stringify([...watches].sort()), [watches]);
   // Watches are re-evaluated on every stop / frame change, and when the adapter has new values (kotlin-lsp first
   // answers "Collecting data…").
   useEffect(() => {
@@ -776,7 +780,7 @@ function VariablesPane({ session }: { session: DebugSession }) {
     };
     // `session` identity changes on every patch; frame/stopSeq capture what matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.id, frame, stopSeq, variablesEpoch, watches]);
+  }, [session.id, frame, stopSeq, variablesEpoch, watchSet]);
 
   const roots = useMemo<VarRoot[]>(() => {
     const out: VarRoot[] = [];
