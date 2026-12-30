@@ -10,12 +10,13 @@ import { useProject } from "@/platform/project";
 import { notifications, registerEditorBanner } from "@/workbench/contributions";
 import { pickItems, promptInput } from "@/workbench/inputDialogs";
 import { loadRecent } from "@/features/welcome/recent";
-import { showNewProject } from "./NewProject";
+import { showNewProject } from "./newProjectState";
 import { tx } from "@/platform/i18n";
-import { showNewModule } from "./NewModule";
+import { showNewModule } from "./newModuleState";
 
 /** localStorage prefixes of IDE-level state exported with the settings (templates, macros, layouts). */
 export const EXPORTED_STORAGE = [
+  "openidea.emmet.",
   "openidea.liveTemplates.",
   "openidea.fileTemplates.",
   "openidea.postfix.",

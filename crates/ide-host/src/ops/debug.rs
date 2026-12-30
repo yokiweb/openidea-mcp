@@ -7,6 +7,7 @@ mod output;
 
 use crate::Host;
 use ide_command::command;
+use ide_core::process::manual_proxy_twins;
 use ide_core::settings::Settings;
 use ide_core::{DebugSessionId, IdeResult};
 use ide_dap::*;
@@ -15,7 +16,33 @@ use std::path::{Path, PathBuf};
 
 /// Starts a session owned by this window: its events (and those of child sessions) go here only.
 #[command(trust = trusted)]
-pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) -> IdeResult<DebugSessionId> {
+pub async fn debug_start(host: &Host, window: &str, config: LaunchConfig) -> IdeResult<DebugSessionId> {
+    debug_start_with_password(host, window, config, None).await
+}
+
+/// [`debug_start`] with a one-shot sudo password for elevated launches on Remote Dev hosts.
+#[command(trust = trusted)]
+pub async fn debug_start_elevated(
+    host: &Host,
+    window: &str,
+    config: LaunchConfig,
+    elevation_password: String,
+) -> IdeResult<DebugSessionId> {
+    debug_start_with_password(
+        host,
+        window,
+        config,
+        Some(ide_core::elevated::ElevationPassword::new(elevation_password)),
+    )
+    .await
+}
+
+async fn debug_start_with_password(
+    host: &Host,
+    window: &str,
+    mut config: LaunchConfig,
+    elevation_password: Option<ide_core::elevated::ElevationPassword>,
+) -> IdeResult<DebugSessionId> {
     let project = host.project(window)?;
     project.require_trust()?;
     let plugin_run = take_plugin_run(&mut config)?;
@@ -74,12 +101,14 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         let plots = super::plots::prepare(host, &project).await;
         // The debuggee inherits the IDE's environment as a run started in its folder does.
         let dir = config.cwd.as_deref().map(|c| c.to_path_buf()).unwrap_or_else(|| project.root.clone());
-        super::python::prepare_debug(
-            &mut config,
-            &paths,
-            plots.as_ref().map(|p| (p, dir.as_path())),
-            conda.as_deref(),
-        )?;
+        // A conda environment's `activate.d` scripts run here.
+        config = host
+            .blocking(move || {
+                let plots = plots.as_ref().map(|p| (p, dir.as_path()));
+                super::python::prepare_debug(&mut config, &paths, plots, conda.as_deref())?;
+                Ok(config)
+            })
+            .await?;
     }
     let label = window;
     let mut window_sink = host.window_sink(label);
@@ -100,6 +129,13 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
         config = host
             .blocking(move || {
                 apply_cmake_toolchain_env(&mut config, &settings, name.as_deref())?;
+                // A Docker toolchain builds binaries this machine has no debugger for: the
+                // program runs in the container, where nothing is attached to it yet.
+                if super::build::cmake_container(&settings, name.as_deref())?.is_some() {
+                    return Err(ide_core::IdeError::unavailable(
+                        "Debugging a CMake configuration built by a Docker toolchain is not supported yet: run it, or choose a toolchain on this machine",
+                    ));
+                }
                 Ok(config)
             })
             .await?;
@@ -117,6 +153,7 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
                     &mut config.args,
                     &mut config.extra_json,
                     &settings.languages.go.build_tags,
+                    config.elevated,
                 )?;
                 Ok(config)
             })
@@ -207,9 +244,17 @@ pub async fn debug_start(host: &Host, window: &str, mut config: LaunchConfig) ->
     let server_port = debug_server_port(&config);
     if let Some(port) = server_port {
         add_debug_server_preamble(host, window, &mut config, port);
+        if config.request == "launch"
+            && let Ok(project) = host.project(window)
+        {
+            add_launch_env(&mut config, |own| project.lsp.java_debug_auto_proxy(port, own));
+        }
     }
     let exception_classes = server_port.and_then(|port| exception_class_backend(host, window, port));
-    let result = host.debugger.start_with_cancel(config, owner, custom, exception_classes, cancel).await;
+    let result = host
+        .debugger
+        .start_with_cancel_and_password(config, owner, custom, exception_classes, cancel, elevation_password)
+        .await;
     flush_output();
     if let Ok(id) = &result {
         let sink = host.window_sink(label);
@@ -376,6 +421,23 @@ fn add_debug_server_preamble(host: &Host, window: &str, config: &mut LaunchConfi
     config.extra_json = Some(serde_json::Value::Object(extra).to_string());
 }
 
+/// Adds what `vars` gives for the names of a launch's variables (its launch JSON's `env`, which
+/// replaces the configuration's) and the other case of a proxy they name: the launch can't take
+/// the manual proxy's out of the environment its debug server runs in.
+fn add_launch_env(config: &mut LaunchConfig, vars: impl FnOnce(&[String]) -> Vec<(String, String)>) {
+    let mut extra: Option<serde_json::Value> = config.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok());
+    if let Some(env) = extra.as_mut().and_then(|extra| extra.get_mut("env")?.as_object_mut()) {
+        let own: Vec<String> = env.keys().cloned().collect();
+        let twins = manual_proxy_twins(env.iter().filter_map(|(name, value)| Some((name.as_str(), value.as_str()?))));
+        env.extend(vars(&own).into_iter().chain(twins).map(|(name, value)| (name, value.into())));
+        config.extra_json = extra.map(|extra| extra.to_string());
+    } else {
+        let own: Vec<String> = config.env.keys().cloned().collect();
+        let twins = manual_proxy_twins(config.env.iter().map(|(name, value)| (name.as_str(), value.as_str())));
+        config.env.extend(vars(&own).into_iter().chain(twins));
+    }
+}
+
 /// Lets the session ask the jdtls that runs it about its JVM. Without a module (no jdtls, or a
 /// debug server it did not start) the session keeps the debugger-only memory view.
 fn attach_jvm_inspector(host: &Host, window: &str, session: DebugSessionId, port: u16) {
@@ -385,6 +447,10 @@ fn attach_jvm_inspector(host: &Host, window: &str, session: DebugSessionId, port
     if let Err(e) = host.debugger.set_jvm_inspector(session, inspector) {
         tracing::debug!("jvm inspector for session {session:?}: {e}");
         return;
+    }
+    let redefiner = std::sync::Arc::new(ide_lsp::JdtClassRedefiner::new(project.lsp.clone(), module.clone()));
+    if let Err(e) = host.debugger.set_class_redefiner(session, redefiner) {
+        tracing::debug!("class redefiner for session {session:?}: {e}");
     }
     let tracer = std::sync::Arc::new(ide_lsp::JdtStreamTracer::new(project.lsp.clone(), module));
     if let Err(e) = host.debugger.set_stream_tracer(session, tracer) {
@@ -541,7 +607,7 @@ fn keep_vm_argfiles_on_command_line(mut config: LaunchConfig) -> LaunchConfig {
 }
 
 /// The project's source and test roots, as the IDE detects them (no Maven / Gradle import needed).
-fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
+pub(super) fn java_source_roots(project: &crate::project::Project) -> Vec<PathBuf> {
     use ide_workspace::roots::RootKind;
     project
         .roots()
@@ -902,6 +968,16 @@ pub fn debug_session_suspended(host: &Host, session: DebugSessionId) -> Option<b
     host.debugger.session_suspended(session)
 }
 
+/// The last console output of one of this window's sessions, also for a while after it ended.
+pub fn debug_console(host: &Host, window: &str, session: DebugSessionId) -> Option<ide_dap::SessionConsole> {
+    host.debugger.console(host.owner_window(window), session)
+}
+
+/// Id and name of this window's sessions whose console output is kept, oldest first.
+pub fn debug_consoles(host: &Host, window: &str) -> Vec<(DebugSessionId, String)> {
+    host.debugger.consoles(host.owner_window(window))
+}
+
 /// The thread the session last stopped in, when the adapter named one. Frame tools default to it.
 pub fn debug_stopped_thread(host: &Host, session: DebugSessionId) -> Option<i64> {
     host.debugger.stopped_thread(session)
@@ -981,6 +1057,18 @@ pub async fn debug_step_in_target(
 #[command(trust = trusted)]
 pub async fn debug_restart_frame(host: &Host, session: DebugSessionId, frame_id: i64) -> IdeResult<()> {
     host.debugger.restart_frame(session, frame_id).await
+}
+
+/// Set Next Statement: `thread_id` continues from `line` (0-based) of `path`.
+#[command(trust = trusted)]
+pub async fn debug_set_next_statement(
+    host: &Host,
+    session: DebugSessionId,
+    thread_id: i64,
+    path: PathBuf,
+    line: u32,
+) -> IdeResult<()> {
+    host.debugger.set_next_statement(session, thread_id, path, line).await
 }
 
 /// Breakpoints of a debugged page on DOM events and on requests (js-debug).
@@ -1197,6 +1285,45 @@ pub async fn debug_jvm_memory_referrers(
 mod tests {
     use super::*;
 
+    /// The launch JSON's `env` replaces the configuration's.
+    #[test]
+    fn launch_variables_join_the_ones_the_program_gets() {
+        let add = |own: &[String]| vec![("added".to_owned(), own.join(","))];
+        let mut config = launch("java-debug", "launch", serde_json::json!({"debugServer": 5005}));
+        add_launch_env(&mut config, add);
+        assert_eq!(config.env["added"], "JAVA_TOOL_OPTIONS,JDK_JAVA_OPTIONS");
+        let mut config = launch("java-debug", "launch", serde_json::json!({"env": {"PORT": "1"}}));
+        add_launch_env(&mut config, add);
+        let extra: serde_json::Value = serde_json::from_str(config.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(extra["env"], serde_json::json!({"PORT": "1", "added": "PORT"}));
+        assert!(!config.env.contains_key("added"));
+    }
+
+    /// java-debug adds a launch's variables to the ones its jdtls runs with.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_proxy_covers_the_manual_one_of_the_debug_server() {
+        use ide_core::proxy_settings::{ProxyMode, ProxySettings, set_proxy};
+        let _alone = crate::shell_env::tests::PROXY.lock();
+        set_proxy(ProxySettings { mode: ProxyMode::Manual, host: "manual".into(), ..Default::default() });
+        let own = serde_json::json!({"HTTPS_PROXY": "mine", "no_proxy": "a", "http_proxy": "b", "HTTP_PROXY": "c"});
+        let mut json = launch("java-debug", "launch", serde_json::json!({ "env": own }));
+        add_launch_env(&mut json, |_| Vec::new());
+        let mut plain = launch("java-debug", "launch", serde_json::json!({}));
+        plain.env = serde_json::from_value(own.clone()).unwrap();
+        add_launch_env(&mut plain, |_| Vec::new());
+        set_proxy(ProxySettings::default());
+        let mut expected = own.clone();
+        expected["https_proxy"] = "mine".into();
+        expected["NO_PROXY"] = "a".into();
+        let extra: serde_json::Value = serde_json::from_str(json.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(extra["env"], expected);
+        assert_eq!(serde_json::to_value(&plain.env).unwrap(), expected);
+        plain.env = serde_json::from_value(own.clone()).unwrap();
+        add_launch_env(&mut plain, |_| Vec::new());
+        assert_eq!(serde_json::to_value(&plain.env).unwrap(), own, "only a manual proxy needs it");
+    }
+
     fn launch(adapter: &str, request: &str, extra: serde_json::Value) -> LaunchConfig {
         LaunchConfig {
             name: "DromaraApplication".into(),
@@ -1207,6 +1334,7 @@ mod tests {
             cwd: None,
             env: [("JDK_JAVA_OPTIONS".into(), "".into()), ("JAVA_TOOL_OPTIONS".into(), "".into())].into(),
             extra_json: Some(extra.to_string()),
+            elevated: false,
         }
     }
 
@@ -1619,6 +1747,7 @@ ide_command::domain!(
     debug_replace_breakpoints,
     debug_resolve_variable,
     debug_restart_frame,
+    debug_set_next_statement,
     debug_resume,
     debug_run_to,
     debug_scopes,
@@ -1632,6 +1761,7 @@ ide_command::domain!(
     debug_set_variable,
     debug_stack_trace,
     debug_start,
+    debug_start_elevated,
     debug_step,
     debug_step_in_target,
     debug_step_in_targets,

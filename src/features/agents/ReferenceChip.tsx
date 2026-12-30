@@ -12,6 +12,7 @@ import { iconNode } from "@/ui/iconNode";
 import { executeAction } from "@/platform/actions";
 import { openExternalUrl } from "@/platform/openUrl";
 import { tx, useTx } from "@/platform/i18n";
+import { Markdown } from "./Markdown";
 import { call, commands } from "@/platform/ipc";
 import { isImagePath } from "@/platform/fileTypes";
 import { basename } from "@/platform/project";
@@ -51,13 +52,19 @@ export function fileExists(path: string): Promise<boolean> {
   return known;
 }
 
-/** Opens a referenced file at its first line, or selects a folder in the Project view. */
+/** Opens a referenced file with its lines selected, or selects a folder in the Project view. */
 export function openReference(path: string, mention: Mention) {
   if (mention.dir) {
     void executeAction("navigate.selectInProjectView", path.replace(/\/$/, ""));
     return;
   }
-  const selection = mention.lines ? { line: mention.lines.from - 1, col: 0 } : undefined;
+  const { lines } = mention;
+  const selection = lines && {
+    line: lines.from - 1,
+    col: 0,
+    // openFile clamps the column to the end of the line.
+    ...(lines.to > lines.from && { endLine: lines.to - 1, endCol: Number.MAX_SAFE_INTEGER }),
+  };
   void editorService().openFile(path, { selection, focus: true });
 }
 
@@ -121,7 +128,7 @@ function linkAriaLabel(text: string, kind: LinkKind): string {
   return tx`Link ${text}`;
 }
 
-const openLink = (url: string) => void openExternalUrl(url);
+const openLink = (url: string) => void openExternalUrl(url, { allowHandlers: true });
 
 /** A web link's chip as DOM, for the composer's editor: a click opens it; `onRemove` adds its × button. */
 export function linkChipElement(url: string, label: string | null, onRemove?: () => void): HTMLElement {
@@ -227,13 +234,21 @@ export function ReferencedText({ text, cwd, names }: { text: string; cwd: string
   return (
     <span ref={setRoot} className={styles.text}>
       {blocks.map((block, n) => {
-        if (block.kind === "code")
+        if (block.kind === "code") {
+          if (block.info.trim() === "")
+            return (
+              // oxlint-disable-next-line react/no-array-index-key -- blocks can repeat; position is the identity
+              <div key={n} className={styles.markdownBlock}>
+                <Markdown text={block.text} cwd={cwd} />
+              </div>
+            );
           // oxlint-disable-next-line react/no-array-index-key -- blocks can repeat; position is the identity
           return <CodeCard key={n} info={block.info} body={block.text} />;
+        }
         if (block.kind === "quote")
           return (
             // oxlint-disable-next-line react/no-array-index-key -- quotes can repeat; position is the identity
-            <div key={n} className={styles.quote}>
+            <div key={n} className={styles.quote} dir="auto">
               {block.text}
             </div>
           );

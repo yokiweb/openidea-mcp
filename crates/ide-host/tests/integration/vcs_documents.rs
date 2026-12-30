@@ -24,7 +24,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let base = dunce::canonicalize(temp.path()).unwrap();
+        let base = ide_core::canonicalize(temp.path()).unwrap();
         let root = base.join("project");
         // The command must synchronize documents even when watcher delivery is excluded.
         let path = root.join("node_modules/query.sql");
@@ -81,7 +81,7 @@ async fn linked_editor_files_use_target_history_and_unsaved_text() {
     use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
-    let base = dunce::canonicalize(temp.path()).unwrap();
+    let base = ide_core::canonicalize(temp.path()).unwrap();
     let target = base.join("target");
     let root = base.join("workspace");
     std::fs::create_dir_all(target.join("sub")).unwrap();
@@ -242,6 +242,22 @@ async fn applying_patch_reloads_clean_open_documents_before_returning() {
 async fn writing_patch_file_reloads_its_clean_open_document() {
     let f = Fixture::new().await;
     vcs::vcs_write_patch(&f.host, "main", f.path.clone(), OTHER.into(), None).await.unwrap();
+    f.assert_clean(OTHER);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_a_file_reloads_its_clean_open_document() {
+    let f = Fixture::new().await;
+    let data = OTHER.as_bytes().to_vec().into();
+    ide_host::ops::fs::fs_replace_file_bytes(&f.host, "main", f.path.clone(), data).await.unwrap();
+    f.assert_clean(OTHER);
+
+    // Another encoding is detected, not read with the old one.
+    let utf16 = ide_vfs::encode(ORIGINAL, "utf-16le", true).unwrap();
+    ide_host::ops::fs::fs_replace_file_bytes(&f.host, "main", f.path.clone(), utf16.into()).await.unwrap();
+    assert_eq!(f.project.documents.snapshot(f.doc).unwrap().text, ORIGINAL);
+    let data = OTHER.as_bytes().to_vec().into();
+    ide_host::ops::fs::fs_replace_file_bytes(&f.host, "main", f.path.clone(), data).await.unwrap();
     f.assert_clean(OTHER);
 }
 

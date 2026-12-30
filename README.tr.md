@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · Türkçe · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.ar.md">العربية</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · Türkçe · <a href="README.az.md">Azərbaycanca</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.ar.md">العربية</a>
 </p>
 
 <p align="center">
@@ -68,7 +68,7 @@ temalar, dosya simgeleri ve diller ekler. Korumalı (sandbox) WebAssembly bileş
 temalar, simge temaları ve diller için hiç kod yazmak gerekmez.
 
 Eklentileri Ayarlar › Eklentiler (Settings › Plugins) bölümünden kur ya da
-`openidea-plugin new` ile kendininkini başlat. Ayrıntılar için [OpenIDEA eklentisi yazmak](https://openidea.sh/en/plugins) sayfasına
+`openidea-plugin new` ile kendininkini başlat. Ayrıntılar için [OpenIDEA eklentisi yazmak](https://openidea.sh/en/plugins/overview) sayfasına
 bak. Eklenti API'si hâlâ önizleme aşamasında.
 
 ## Topluluk
@@ -78,9 +78,9 @@ bak. Eklenti API'si hâlâ önizleme aşamasında.
 
   <img src=".github/assets/qq-group-qr.png" alt="OpenIDEA QQ grubu QR kodu" width="200">
 
-- WeChat grubu, katılmak için kodu okut:
+- Grup daveti için WeChat’te kodu okutup bizi arkadaş olarak ekle.
 
-  <img src=".github/assets/wechat-group-8.png" alt="WeChat grubu QR kodu" width="200">
+  <img src=".github/assets/wechat-contact.png" alt="WeChat’te arkadaş eklemek için QR kodu" width="200">
 
 - Katkıda bulunmak için: [CONTRIBUTING.md](CONTRIBUTING.md) ve [katkıcı belgeleri](https://openidea.sh/en/contribute/setup).
 

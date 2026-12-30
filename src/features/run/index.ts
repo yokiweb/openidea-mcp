@@ -45,7 +45,7 @@ import {
   selectFlutterDevice,
   useFlutterDevices,
 } from "@/workbench/flutterDevices";
-import { chooserJustClosed, ConfigChooserOverlay } from "./ConfigChooser";
+import { chooserJustClosed } from "./chooserClosed";
 import {
   discover,
   resetUnitTests,
@@ -64,9 +64,11 @@ import {
   modifyContext,
   prepareMenu,
   runContextAction,
+  runPoints,
+  type RunPoint,
 } from "./contextRun";
 import { runWithExecutor } from "./executors";
-import { notifyCwdError, withExpandedCwd } from "./cwdMacros";
+import { notifyMacroError, withExpandedRunMacros } from "./cwdMacros";
 import { debugPluginJava, debugWithAgent, jdwpLaunch } from "./javaDebug";
 import { debugDotnetTest } from "./dotnetDebug";
 import { debugXcodeApp } from "./xcodeDebug";
@@ -77,6 +79,7 @@ import { RunDialogsOverlay } from "./dialogs";
 import { registerExternalTools } from "./externalTools";
 import { openImport } from "./importConfigs";
 import { watchJetbrainsImportOffer } from "./importOffer";
+import { registerUnlinkedProject } from "./unlinkedProject";
 import { registerComposerInstall } from "./composerInstall";
 import { registerNpmInstall } from "./npmInstall";
 import { registerInstallDependencies } from "./installDependencies";
@@ -101,7 +104,7 @@ import {
   runServiceSelection,
   watchServiceRunningCount,
 } from "./services";
-import { tomcatDebugExtension } from "./TomcatSessionPanel";
+import { tomcatDebugExtension } from "./tomcatDebug";
 import { liveServiceSession, serviceSessions, withoutAttachedDebug } from "./serviceSessions";
 import { ServiceImportHost } from "./serviceImport";
 import { selectedBuildTarget } from "./buildTarget";
@@ -117,9 +120,12 @@ import {
   installBuildTomcatSync,
   listenForApplicationDeactivation,
   showApplicationUpdate,
+  updateClasses,
+  updateTargetConfigId,
   updatableSessions,
 } from "./applicationUpdate";
 import { hotReload, hotReloadSession, hotRestart, syncFlutterRunApps } from "./flutterHotReload";
+import { registerAndroidBuildActions } from "./androidBuild";
 import { registerFlutterBuildActions } from "./flutterBuild";
 import { selectAndroidVariant, toggleAndroidVariants } from "./AndroidVariantChooser";
 import {
@@ -138,10 +144,13 @@ import { makeGutter } from "./makeGutter";
 import { npmGutter } from "./npmGutter";
 import { syncClangdDatabase } from "./clangdDatabase";
 import { launchSettingsGutter } from "./launchSettingsGutter";
+import { terraformGutter } from "./terraformGutter";
 import { runGutter } from "./runGutter";
-import { markdownCommandGutter } from "./markdownCommands";
+import { previewBlockCommands } from "@/platform/markdownCommands";
+import { commandMenuItems, markdownCommandGutter, type CommandEntry } from "./markdownCommands";
 import { gradleDelegation } from "./gradleRun";
 import { activateStackTrace, useStackTraces } from "./stackTrace";
+import { activateTestImport } from "./importedTests";
 import { activateThreadDumps } from "./threadDump/actions";
 import { activateDotnetDiagnostics } from "./dotnetDiagnostics/actions";
 import { clearRuntimeCache } from "./runtimes";
@@ -184,6 +193,11 @@ import { loadDeviceProviders, onDevice } from "./devices";
 import { tx } from "@/platform/i18n";
 import { UNITY_CONFIG_KIND, UNITY_TEST_KIND, showUnityAttach } from "./unity";
 import { registerUnityTestActions } from "./unityActions";
+
+const ConfigChooserOverlay = lazyWhen(
+  () => useRun((s) => s.chooserOpen),
+  () => import("./ConfigChooser").then((m) => m.ConfigChooserOverlay),
+);
 
 function trackFailedTestSelection(): () => void {
   let signature = "";
@@ -272,9 +286,9 @@ async function debugLaunch(config: RunConfig, chain: readonly string[], show?: b
   if (android && (await androidDebugRefused(config, show))) return;
   config = await withChosenVariant(config);
   try {
-    config = await withExpandedCwd(config);
+    config = await withExpandedRunMacros(config);
   } catch (e) {
-    return notifyCwdError(config, e);
+    return notifyMacroError(config, e);
   }
   try {
     // An Android App's run gets the device ready itself, where Stop can end the wait for an emulator.
@@ -623,7 +637,7 @@ function useRunningCount(): number | null {
 }
 
 const CONFIG_FILES =
-  /(?:^|\/)(?:\.openidea\/run(?:\.local)?\.toml|package\.json|deno\.jsonc?|Cargo\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|Makefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json)$/;
+  /(?:^|\/)(?:\.openidea\/run(?:\.local)?\.toml|package\.json|deno\.jsonc?|Cargo\.toml|gleam\.toml|build\.gradle(?:\.kts)?|pom\.xml|go\.(?:mod|work)|pyproject\.toml|setup\.cfg|pytest\.ini|manage\.py|Makefile|justfile|CMakeLists\.txt|CMakeCache\.txt|index-[^/]+\.json)$/;
 
 const RELOAD_DEBOUNCE_MS = 300;
 const RELOAD_MAX_WAIT_MS = 1000;
@@ -670,6 +684,15 @@ export function activate(): () => void {
       stripe: "onUse",
       order: 7,
       component: lazyComponent(() => import("./UnitTestsView").then((m) => m.UnitTestsView)),
+    }),
+    // The Debug tool window's console toolbar shows the Update button for debugged application
+    // configurations; the Run view has its own button. `ContributedToolbar` passes the session's
+    // `defaultArg` ({ id, configId, kind, running, debug }) to `run.updateApplication`.
+    registerMenuSlotItem("runConsole.toolbar", {
+      action: "run.updateApplication",
+      label: "Update Application",
+      icon: "refresh",
+      when: 'runDebug && runActive && (runConfigKind == "tomcat" || runConfigKind == "spring-boot")',
     }),
     registerActions([
       {
@@ -754,12 +777,14 @@ export function activate(): () => void {
     registerUnityTestActions(),
     registerGoActions(),
     registerSwiftPackageActions(),
+    registerAndroidBuildActions(),
     registerFlutterBuildActions(),
     registerXcodeCleanActions(),
     syncCMakeBuildMenu(),
     registerCocoaPodsActions(),
     registerRunTabActions(),
     registerComposerInstall(),
+    registerUnlinkedProject(),
     registerNpmInstall(),
     registerInstallDependencies(),
     syncClangdDatabase(),
@@ -802,6 +827,7 @@ export function activate(): () => void {
     onWorkflowSettingsChange((w) => w.console, applyConsoleSettings),
     registerExternalTools(),
     activateStackTrace(),
+    activateTestImport(),
     activateThreadDumps(),
     activateDotnetDiagnostics(),
     listenForApplicationDeactivation(),
@@ -823,6 +849,7 @@ export function activate(): () => void {
     registerEditorContribution({ id: "run.npmScripts", order: 58, extensions: npmGutter }),
     registerEditorContribution({ id: "run.markdownCommands", order: 58, extensions: markdownCommandGutter }),
     registerEditorContribution({ id: "run.launchSettings", order: 58, extensions: launchSettingsGutter }),
+    registerEditorContribution({ id: "run.terraform", order: 58, extensions: terraformGutter }),
     registerMenuGroup({
       id: "run.context",
       menus: ["editor", "projectView", "editorTab"],
@@ -831,12 +858,45 @@ export function activate(): () => void {
     }),
     registerActions([
       {
+        id: "run.markdownBlock",
+        title: "Run Markdown Code Block",
+        category: "Run",
+        hidden: true,
+        run: async ({ arg }) => {
+          if (!arg || typeof arg !== "object") return;
+          const { language, source, path, x, y } = arg as {
+            language?: string | null;
+            source?: string;
+            path?: string;
+            x?: number;
+            y?: number;
+          };
+          if (!path || typeof source !== "string") return;
+          const commands = previewBlockCommands(typeof language === "string" ? language : null, source);
+          if (!commands.length) return;
+          const entry: CommandEntry = { kind: "block", name: "preview", line: 0, lines: commands };
+          const items = await commandMenuItems(entry, path);
+          const first = items.length === 1 ? items[0] : undefined;
+          if (first && "run" in first) first.run?.();
+          else if (items.length > 1)
+            showContextMenu({ clientX: typeof x === "number" ? x : 0, clientY: typeof y === "number" ? y : 0 }, items);
+        },
+      },
+      {
         id: "run.updateApplication",
         title: "Update Application",
         category: "Run",
         icon: "refresh",
         when: "run.updatableRunning",
-        run: () => showApplicationUpdate(),
+        run: ({ arg }) => showApplicationUpdate(updateTargetConfigId(arg)),
+      },
+      {
+        id: "run.updateClasses",
+        title: "Update classes and resources",
+        category: "Run",
+        hidden: true,
+        run: ({ arg }) =>
+          updateClasses(arg && typeof arg === "object" && "configId" in arg ? String(arg.configId) : ""),
       },
       {
         id: "run.run",
@@ -1308,6 +1368,24 @@ export function activate(): () => void {
         },
       },
       {
+        id: "run.mcpPoints",
+        title: "Find Run Points for an Agent",
+        description:
+          "Reports the run points of `{ path, text, line }` to the MCP server's `get_run_configurations`: all of the file's, or the one at `line`.",
+        category: "Run",
+        hidden: true,
+        when: "projectOpen",
+        run: async ({ arg }) => {
+          const { path, text, line, onFound } = arg as {
+            path: string;
+            text: string;
+            line: number | null;
+            onFound: (points: RunPoint[]) => void;
+          };
+          onFound(await runPoints(path, text, line));
+        },
+      },
+      {
         id: "run.pluginStart",
         title: "Run Plugin Configuration",
         category: "Run",
@@ -1632,6 +1710,8 @@ export function activate(): () => void {
     onIdeEvent("settingsChanged", (e) => {
       if (
         !e.key ||
+        // `run.local.toml` was edited; Git ignores it, so `fsChanged` leaves it out.
+        e.key === "run.local" ||
         e.key === "languages" ||
         e.key.startsWith("languages.") ||
         e.key === "cmake" ||

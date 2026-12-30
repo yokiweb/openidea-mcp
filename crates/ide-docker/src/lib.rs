@@ -8,9 +8,11 @@ mod connection;
 mod engine;
 mod model;
 mod process;
+mod registry;
 
 pub use connection::*;
 pub use model::*;
+pub use registry::*;
 
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use process::Stream;
@@ -122,6 +124,17 @@ fn failure(args: &[&str], stderr: &str, stdout: &str) -> IdeError {
     }
 }
 
+/// Runs `docker` with `args` (a `ps` command) and lists its containers. Docker before 20.10
+/// rejects a template naming `State`, so it is asked again without it.
+fn list_containers(ep: &DockerEndpoint, args: &[&str]) -> IdeResult<Vec<DockerContainer>> {
+    let list = |format: &str| run(ep, &[args, &["--format", format]].concat(), QUICK);
+    let out = match list(PS_FORMAT) {
+        Err(e) if model::rejects_state_field(&e.message) => list(&model::ps_format_without_state()),
+        out => out,
+    }?;
+    Ok(parse_containers(&out))
+}
+
 /// Whether docker can be used right now.
 pub fn availability(ep: &DockerEndpoint) -> DockerAvailability {
     if docker_executable().is_none()
@@ -162,15 +175,19 @@ pub fn snapshot(ep: &DockerEndpoint) -> DockerSnapshot {
     }
     const FMT: &str = "{{json .}}";
     let (containers, images, volumes, networks) = std::thread::scope(|s| {
-        let c = s.spawn(|| run(ep, &["ps", "--all", "--no-trunc", "--format", PS_FORMAT], QUICK));
+        let c = s.spawn(|| list_containers(ep, &["ps", "--all", "--no-trunc"]));
         let i = s.spawn(|| run(ep, &["image", "ls", "--no-trunc", "--format", FMT], QUICK));
         let v = s.spawn(|| run(ep, &["volume", "ls", "--format", FMT], QUICK));
         let n = s.spawn(|| run(ep, &["network", "ls", "--no-trunc", "--format", FMT], QUICK));
-        let join = |h: std::thread::ScopedJoinHandle<'_, IdeResult<String>>| {
+        fn join<T>(h: std::thread::ScopedJoinHandle<'_, IdeResult<T>>) -> IdeResult<T> {
             h.join().unwrap_or_else(|_| Err(IdeError::internal("docker listing panicked")))
-        };
+        }
         (join(c), join(i), join(v), join(n))
     });
+    match containers {
+        Ok(containers) => snap.containers = containers,
+        Err(e) => snap.errors.push(format!("Containers: {}", e.message)),
+    }
     let mut take = |r: IdeResult<String>, what: &str| match r {
         Ok(text) => Some(text),
         Err(e) => {
@@ -178,9 +195,6 @@ pub fn snapshot(ep: &DockerEndpoint) -> DockerSnapshot {
             None
         }
     };
-    if let Some(t) = take(containers, "Containers") {
-        snap.containers = parse_containers(&t);
-    }
     if let Some(t) = take(images, "Images") {
         snap.images = parse_images(&t);
     }
@@ -208,8 +222,7 @@ pub fn containers(ep: &DockerEndpoint, labels: &[String]) -> IdeResult<Vec<Docke
     let filters: Vec<String> = labels.iter().flat_map(|l| ["--filter".to_owned(), format!("label={l}")]).collect();
     let mut args: Vec<&str> = vec!["ps", "--all", "--no-trunc"];
     args.extend(filters.iter().map(String::as_str));
-    args.extend(["--format", PS_FORMAT]);
-    run(ep, &args, QUICK).map(|text| parse_containers(&text))
+    list_containers(ep, &args)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -441,8 +454,7 @@ pub fn find_devcontainer(
     {
         list?
     } else {
-        let out = run(ep, &["ps", "--all", "--no-trunc", "--format", PS_FORMAT], QUICK)?;
-        parse_containers(&out)
+        list_containers(ep, &["ps", "--all", "--no-trunc"])?
     };
     Ok(find_devcontainer_in(&containers, folder, config_path))
 }
@@ -618,6 +630,7 @@ fn run_streaming(
 pub fn pull(
     ep: &DockerEndpoint,
     reference: &str,
+    platform: Option<&str>,
     auth: Option<&RegistryAuth>,
     cancel: &CancellationToken,
     on_output: &dyn Fn(String),
@@ -626,11 +639,13 @@ pub fn pull(
     if reference.is_empty() || reference.starts_with('-') {
         return Err(IdeError::invalid("enter an image name, e.g. postgres:16"));
     }
-    let Some(auth) = auth else { return run_streaming(ep, None, &["pull", reference], cancel, on_output) };
+    let platform = platform.map(|p| format!("--platform={p}"));
+    let args: Vec<&str> = ["pull"].into_iter().chain(platform.as_deref()).chain([reference]).collect();
+    let Some(auth) = auth else { return run_streaming(ep, None, &args, cancel, on_output) };
     let config = TempConfig::new()?;
     on_output(format!("Logging in to {} as {}", auth.address, auth.username));
-    login_in(ep, &config.dir, auth, Some(cancel))?;
-    run_streaming(ep, Some(&config.dir), &["pull", reference], cancel, on_output)
+    login_answer(login_in(ep, Some(&config.dir), &auth.address, Some(auth), Some(cancel))?)?;
+    run_streaming(ep, Some(&config.dir), &args, cancel, on_output)
 }
 
 /// `docker push <target>`, tagging `source` as `target` first when they differ (IDEA's Push
@@ -654,7 +669,7 @@ pub fn push(
     let Some(auth) = auth else { return run_streaming(ep, None, &["push", target], cancel, on_output) };
     let config = TempConfig::new()?;
     on_output(format!("Logging in to {} as {}", auth.address, auth.username));
-    login_in(ep, &config.dir, auth, Some(cancel))?;
+    login_answer(login_in(ep, Some(&config.dir), &auth.address, Some(auth), Some(cancel))?)?;
     run_streaming(ep, Some(&config.dir), &["push", target], cancel, on_output)
 }
 
@@ -662,33 +677,59 @@ pub fn push(
 /// stored in the user's docker config.
 pub fn login(ep: &DockerEndpoint, auth: &RegistryAuth) -> IdeResult<String> {
     let config = TempConfig::new()?;
-    login_in(ep, &config.dir, auth, None)
+    login_answer(login_in(ep, Some(&config.dir), &auth.address, Some(auth), None)?)
 }
 
-fn login_in(
-    ep: &DockerEndpoint,
-    config: &Path,
-    auth: &RegistryAuth,
-    cancel: Option<&CancellationToken>,
-) -> IdeResult<String> {
-    let host = registry_host(&auth.address);
-    let user = auth.username.trim();
-    if host.is_empty() || host.starts_with('-') || user.is_empty() || user.starts_with('-') {
-        return Err(IdeError::invalid("the registry needs an address and a username"));
-    }
-    let mut args = vec!["login", "--username", user, "--password-stdin"];
-    // Docker Hub is the CLI's default server.
-    if host != "docker.io" {
-        args.push(&host);
-    }
-    let mut cmd = command(ep, &args)?;
-    cmd.env("DOCKER_CONFIG", config);
-    let out = process::run_with_input(cmd, QUICK, cancel, Some(&auth.password))?;
+/// [`login`] with a cancellation signal (stops the docker CLI child when cancelled).
+pub fn login_cancellable(ep: &DockerEndpoint, auth: &RegistryAuth, cancel: &CancellationToken) -> IdeResult<String> {
+    let config = TempConfig::new()?;
+    login_answer(login_in(ep, Some(&config.dir), &auth.address, Some(auth), Some(cancel))?)
+}
+
+fn login_answer(out: process::Output) -> IdeResult<String> {
     if out.success {
         Ok(out.stdout.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("Login Succeeded").to_owned())
     } else {
-        Err(failure(&args, &out.stderr, &out.stdout))
+        Err(failure(&["login"], &out.stderr, &out.stdout))
     }
+}
+
+/// Runs `docker login` through `ep`'s engine. With `auth`, it logs in with `auth`'s username
+/// and password on stdin and stores the result only in `config`. Without `auth`, it runs
+/// `docker login <registry>` with the user's own Docker configuration and stdin closed, so
+/// the Docker CLI uses its stored credentials or fails without prompting.
+pub(crate) fn login_in(
+    ep: &DockerEndpoint,
+    config: Option<&Path>,
+    address: &str,
+    auth: Option<&RegistryAuth>,
+    cancel: Option<&CancellationToken>,
+) -> IdeResult<process::Output> {
+    let host = registry_host(address);
+    if host.is_empty() || host.starts_with('-') {
+        return Err(IdeError::invalid("the registry needs an address and a username"));
+    }
+    let mut args = vec!["login"];
+    let mut password = None;
+    if let Some(auth) = auth {
+        let user = auth.username.trim();
+        if user.is_empty() || user.starts_with('-') {
+            return Err(IdeError::invalid("the registry needs an address and a username"));
+        }
+        args.extend(["--username", user, "--password-stdin"]);
+        // Docker Hub is the CLI's default server.
+        if host != "docker.io" {
+            args.push(&host);
+        }
+        password = Some(auth.password.as_str());
+    } else {
+        args.push(&host);
+    }
+    let mut cmd = command(ep, &args)?;
+    if let Some(dir) = config {
+        cmd.env("DOCKER_CONFIG", dir);
+    }
+    process::run_with_input(cmd, QUICK, cancel, password)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -764,6 +805,60 @@ pub fn compose_op(
         ComposeOp::Down => "down",
     });
     run_streaming(ep, None, &args, cancel, on_output)
+}
+
+/// A service of a Compose project, as the labels of one of its containers describe it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposeService {
+    pub project: String,
+    pub service: String,
+    pub files: Vec<String>,
+    /// The `--env-file`s the project was started with; none = its `.env`.
+    pub env_files: Vec<String>,
+    pub working_dir: Option<String>,
+}
+
+/// Runs `service` in `replicas` containers. The ones it keeps are not recreated, even when
+/// the Compose file has changed since, and no other service is started.
+pub fn compose_scale(
+    ep: &DockerEndpoint,
+    service: &ComposeService,
+    replicas: u32,
+    cancel: &CancellationToken,
+    on_output: &dyn Fn(String),
+) -> IdeResult<()> {
+    let args = compose_scale_args(service, replicas)?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_streaming(ep, None, &args, cancel, on_output)
+}
+
+fn compose_scale_args(s: &ComposeService, replicas: u32) -> IdeResult<Vec<String>> {
+    // Without `--file`, docker would take whatever Compose file its working directory has.
+    let (Some(dir), false) = (&s.working_dir, s.files.is_empty()) else {
+        return Err(IdeError::invalid("the Compose files of this service are unknown"));
+    };
+    let not_found = |path: &str| IdeError::not_found(format!("{path} was not found on this machine"));
+    // Docker creates the missing folders of bind mounts, so new containers would start with empty ones.
+    if !Path::new(dir).is_dir() {
+        return Err(not_found(dir));
+    }
+    // The labels docker-compose v1 wrote can hold paths relative to the project directory.
+    let file = |f: &String| {
+        let path = Path::new(dir).join(f);
+        if path.is_file() { Ok(path.to_string_lossy().into_owned()) } else { Err(not_found(&path.to_string_lossy())) }
+    };
+    let mut args: Vec<String> = vec!["compose".into(), "--project-name".into(), s.project.clone()];
+    for f in &s.files {
+        args.extend(["--file".into(), file(f)?]);
+    }
+    for f in &s.env_files {
+        args.extend(["--env-file".into(), file(f)?]);
+    }
+    args.extend(["--project-directory".into(), dir.clone()]);
+    args.extend(["up", "--detach", "--no-recreate", "--no-deps", "--scale"].map(String::from));
+    args.extend([format!("{}={replicas}", s.service), "--".into(), s.service.clone()]);
+    Ok(args)
 }
 
 /// Whether `ep` is a daemon on this machine, where a bind mount of the project
@@ -864,10 +959,11 @@ pub fn cli(
 mod local_tests {
     use super::*;
 
-    /// #9060: Push Image tags the image as the target first when the names differ.
+    /// #9060: Push Image tags the image as the target first when the names differ. A pull names the
+    /// platform only when one is asked for. One test: both point `OPENIDEA_DOCKER` at a script.
     #[cfg(unix)]
     #[test]
-    fn push_tags_the_image_as_the_target_first() {
+    fn push_tags_the_image_first_and_pull_names_the_platform() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("calls");
@@ -880,17 +976,67 @@ mod local_tests {
         let cancel = CancellationToken::new();
         push(&ep, "app:latest", "registry.example.com/team/app:1.0", None, &cancel, &|_| {}).unwrap();
         push(&ep, "app:latest", "app:latest", None, &cancel, &|_| {}).unwrap();
+        pull(&ep, "nginx:1.27", None, None, &cancel, &|_| {}).unwrap();
+        pull(&ep, "nginx:1.27", Some("linux/amd64"), None, &cancel, &|_| {}).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
             [
                 "tag app:latest registry.example.com/team/app:1.0",
                 "push registry.example.com/team/app:1.0",
-                "push app:latest"
+                "push app:latest",
+                "pull nginx:1.27",
+                "pull --platform=linux/amd64 nginx:1.27"
             ]
         );
         assert!(push(&ep, "app:latest", " ", None, &cancel, &|_| {}).is_err());
         assert!(push(&ep, "app:latest", "--all-tags", None, &cancel, &|_| {}).is_err());
+    }
+
+    #[test]
+    fn scaling_changes_one_service_of_the_project_it_was_started_as() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let (base, prod, env) = (file("compose.yaml"), file("prod.yaml"), file("prod.env"));
+        let dir = tmp.path().to_str().unwrap();
+        let web = ComposeService {
+            project: "shop".into(),
+            service: "web".into(),
+            files: vec![base.clone(), prod.clone()],
+            env_files: vec![env.clone()],
+            working_dir: Some(dir.into()),
+        };
+        assert_eq!(
+            compose_scale_args(&web, 3).unwrap().join(" "),
+            format!(
+                "compose --project-name shop --file {base} --file {prod} --env-file {env} --project-directory {dir} \
+                 up --detach --no-recreate --no-deps --scale web=3 -- web"
+            )
+        );
+
+        let relative = ComposeService {
+            files: vec!["compose.yaml".into(), "prod.yaml".into()],
+            env_files: vec!["prod.env".into()],
+            ..web.clone()
+        };
+        assert_eq!(compose_scale_args(&relative, 3).unwrap(), compose_scale_args(&web, 3).unwrap());
+
+        // Never on another set of files than the one the project runs with.
+        for unknown in [
+            ComposeService { files: Vec::new(), ..web.clone() },
+            ComposeService { working_dir: None, ..relative },
+            ComposeService { working_dir: Some(format!("{dir}/moved")), ..web.clone() },
+        ] {
+            assert!(compose_scale_args(&unknown, 3).is_err());
+        }
+        for gone in [&env, &prod] {
+            std::fs::remove_file(gone).unwrap();
+            assert!(compose_scale_args(&web, 3).unwrap_err().to_string().contains(gone.as_str()));
+        }
     }
 
     #[test]

@@ -4,8 +4,26 @@
  * computed by the backend against the unsaved buffer. Clicking a marker opens
  * the inline hunk popup (`HunkPopup.tsx`).
  */
-import { RangeSet, StateEffect, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
-import { EditorView, GutterMarker, ViewPlugin, type PluginValue, type ViewUpdate } from "@codemirror/view";
+import {
+  EditorSelection,
+  RangeSet,
+  StateEffect,
+  StateField,
+  type EditorState,
+  type Extension,
+  type Line,
+  type Range,
+  type Text,
+} from "@codemirror/state";
+import {
+  Decoration,
+  EditorView,
+  GutterMarker,
+  ViewPlugin,
+  type DecorationSet,
+  type PluginValue,
+  type ViewUpdate,
+} from "@codemirror/view";
 import { foldState, foldedRanges } from "@codemirror/language";
 import type { HunkKind, LineHunk } from "@/bindings";
 import { call, commands, isTauri } from "@/platform/ipc";
@@ -25,7 +43,7 @@ import {
 import { renamedFromPath } from "./changes";
 import { currentHunkText, lineStarts, rollbackEdit } from "./hunks";
 import { hasIndex, onStagingAreaChange, stagingAreaOn } from "./staging";
-import { hasNoCommits, repoOf, statusOf, useVcs } from "./store";
+import { hasNoCommits, repoOf, setLinkedFileChanged, statusOf, useVcs } from "./store";
 import { tx } from "@/platform/i18n";
 import { runOp } from "./ops";
 
@@ -333,6 +351,35 @@ function visibleMarkers(state: EditorState): RangeSet<GutterMarker> {
 
 // ---------------------------------------------------------------------------
 
+const setPopupWords = StateEffect.define<DecorationSet>();
+const popupWords = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(value, tr) {
+    if (tr.docChanged) return Decoration.none;
+    for (const effect of tr.effects) if (effect.is(setPopupWords)) return effect.value;
+    return value;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
+export function highlightPopupWords(view: EditorView, marks: readonly Range<Decoration>[], line: Line) {
+  if (!marks.length) return;
+  const words = Decoration.set(marks);
+  const effects: StateEffect<unknown>[] = [setPopupWords.of(words)];
+  if (!view.lineWrapping && view.scrollDOM.scrollWidth > view.scrollDOM.clientWidth) {
+    const word = marks.find(({ from, to }) => from < line.to && to > line.from);
+    if (word) {
+      const range = EditorSelection.range(Math.max(word.from, line.from), Math.min(word.to, line.to));
+      const xMargin = Math.min(view.defaultCharacterWidth * 8, view.scrollDOM.clientWidth / 4);
+      effects.push(EditorView.scrollIntoView(range, { xMargin, yMargin: 0 }));
+    }
+  }
+  view.dispatch({ effects });
+  return () => {
+    if (view.state.field(popupWords, false) === words) view.dispatch({ effects: setPopupWords.of(Decoration.none) });
+  };
+}
+
 /** Popup opener, injected by `HunkPopup.tsx` (avoids a React import here). */
 export interface HunkPopupHooks {
   /** `at` is the offset of the clicked line, when a click on the lane opened the popup. */
@@ -428,6 +475,7 @@ class HunkFetcher implements PluginValue {
       const hunks = staged ?? (!staging || linked ? await call(commands.vcsLineHunks(this.path)) : []);
       if (!current()) return;
       this.view.dispatch({ effects: [setHunksEffect.of(hunks), setLinkedHistory.of(linked)] });
+      setLinkedFileChanged(this.path, linked && hunks.length > 0);
       if (staged) popupHooks?.stagingChanged?.(this.view);
     } catch {
       if (current()) this.clearHunks();
@@ -435,6 +483,7 @@ class HunkFetcher implements PluginValue {
   }
 
   private clearHunks() {
+    setLinkedFileChanged(this.path, false);
     const { state } = this.view;
     if (editorHunks(state).length || hasLinkedHistory(state))
       this.view.dispatch({ effects: [setHunksEffect.of([]), setLinkedHistory.of(false)] });
@@ -442,6 +491,7 @@ class HunkFetcher implements PluginValue {
 
   destroy() {
     this.destroyed = true;
+    popupHooks?.docChanged(this.view);
     clearTimeout(this.timer);
     this.unsub();
     this.offStaging();
@@ -531,6 +581,7 @@ export function changeMarkers(ctx: EditorDocContext): Extension {
   const path = ctx.path;
   return [
     hunkField,
+    popupWords,
     linkedHistoryField,
     gutterLaneMarkers.compute([hunkField, foldState, changeMarkerDisplay], laneMarkers),
     scrollbarMarks.compute([hunkField, changeMarkerDisplay], scrollMarks),

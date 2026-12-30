@@ -147,6 +147,25 @@ pub async fn run_configs(host: &Arc<Host>, window: &str) -> IdeResult<Vec<RunCon
     super::blocking(move || configs(&host, &window)).await
 }
 
+/// Ids of the configurations that loading the project in `dir` would add, for the "not loaded" banner
+/// above its build file; none when the user removed one of them.
+#[command(trust = trusted)]
+pub async fn run_linkable_configs(host: &Arc<Host>, window: &str, dir: PathBuf) -> IdeResult<Vec<String>> {
+    let project = host.project(window)?;
+    super::blocking(move || {
+        let root = &project.root;
+        if dir == *root || !dir.starts_with(root) {
+            return Ok(Vec::new());
+        }
+        let settings = project.settings.effective();
+        let configs = ide_run::detect_linkable(root, &dir, &settings.cmake, &settings.toolchains);
+        let ids: Vec<_> = configs.into_iter().map(|c| c.id).collect();
+        let suppressed = ide_run::load_suppressed_config_ids(root)?;
+        Ok(if ids.iter().any(|id| suppressed.contains(id)) { Vec::new() } else { ids })
+    })
+    .await
+}
+
 /// Cargo's runnable targets whose entry point is this source file.
 #[command(trust = trusted)]
 pub async fn run_cargo_targets(
@@ -276,7 +295,13 @@ pub(super) fn cmake_configs(
                 .filter(|rel| !rel.as_os_str().is_empty())
                 .is_some_and(|rel| excludes.is_match(rel))
         };
-        let detected = ide_run::detect_cmake(dir, &settings.cmake, &settings.toolchains, &skip_dir);
+        let detected = ide_run::detect_cmake(
+            dir,
+            &settings.cmake,
+            &settings.toolchains,
+            &skip_dir,
+            &settings.project_structure.linked_dirs(dir),
+        );
         ide_run::refresh_saved_cmake_profiles(&mut saved, &detected);
         let mut all: Vec<RunConfig> = detected
             .into_iter()
@@ -346,6 +371,7 @@ fn detected_and_saved(
         &settings.cmake,
         &settings.toolchains,
         &skip_dir,
+        &settings.project_structure.linked_dirs(root),
     );
     ide_run::refresh_saved_cmake_profiles(&mut saved, &detected);
     let (maven_dirs, gradle_dirs) = linked_build_dirs(root, settings, gradle.as_deref(), &detected);
@@ -385,7 +411,7 @@ fn linked_build_dirs(
         dirs.dedup();
         dirs
     };
-    let canonical = |dir: &Path| dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = |dir: &Path| ide_core::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let activation = ide_build::maven::ProfileActivation::new(
         root,
         &settings.languages.java.maven,
@@ -584,7 +610,33 @@ pub async fn run_start(
     on_output: Channel<OutputChunk>,
     request: Option<ide_core::RequestId>,
 ) -> IdeResult<RunInfo> {
+    run_start_with_password(host, window, config, on_output, request, None).await
+}
+
+/// [`run_start`] with a one-shot sudo password for elevated launches on Remote Dev hosts.
+#[command(trust = trusted)]
+pub async fn run_start_elevated(
+    host: &Host,
+    window: &str,
+    config: RunConfig,
+    on_output: Channel<OutputChunk>,
+    request: Option<ide_core::RequestId>,
+    elevation_password: String,
+) -> IdeResult<RunInfo> {
+    run_start_with_password(host, window, config, on_output, request, Some(elevation_password)).await
+}
+
+async fn run_start_with_password(
+    host: &Host,
+    window: &str,
+    config: RunConfig,
+    on_output: Channel<OutputChunk>,
+    request: Option<ide_core::RequestId>,
+    elevation_password: Option<String>,
+) -> IdeResult<RunInfo> {
     super::term::apply_output_rate(host, window);
+    let elevation_password =
+        if config.extras.elevated { elevation_password.map(ide_core::elevated::ElevationPassword::new) } else { None };
     let operation = config.extras.params.get("plugin.operation").cloned();
     let plugin_debug =
         config.extras.params.contains_key("__pluginJavaDebug") || config.extras.params.contains_key("__pluginDebug");
@@ -599,6 +651,10 @@ pub async fn run_start(
         let client = client.clone();
         Arc::new(move |chunk| client.emit_output(chunk))
     };
+    // Agents and plugins get a Ruby test run's text; the reporter's records are for the console's test tree.
+    let console = on_output.clone();
+    let records = ide_run::ruby_reporter::applies(&config).then(ide_run::ruby_reporter::RecordFilter::default);
+    let on_output: Emit<OutputChunk> = if records.is_some() { Arc::new(|_| {}) } else { on_output };
     let agent = host.mcp_agent_runs.launch(&project.root, window, &mut config)?;
     let cancel = request.map(|id| host.begin_request(id)).unwrap_or_default();
     let on_output = match &agent {
@@ -620,7 +676,18 @@ pub async fn run_start(
         Some(plugins) => plugins.wrap_run_output(window, &config.id, on_output),
         None => (on_output, None),
     };
-    let result = start_inner(host, window, config, client, on_output, agent.as_ref(), &cancel).await;
+    let on_output: Emit<OutputChunk> = match records {
+        Some(records) => {
+            let records = parking_lot::Mutex::new(records);
+            Arc::new(move |chunk: OutputChunk| {
+                records.lock().chunks(&chunk).into_iter().for_each(|kept| on_output(kept));
+                console(chunk);
+            })
+        }
+        None => on_output,
+    };
+    let result =
+        start_inner(host, window, config, client, on_output, agent.as_ref(), &cancel, elevation_password).await;
     if let Some(agent) = &agent {
         agent.started(&result);
     }
@@ -643,6 +710,7 @@ pub async fn run_start(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_inner(
     host: &Host,
     window: &str,
@@ -651,6 +719,7 @@ async fn start_inner(
     on_output: Emit<OutputChunk>,
     agent: Option<&crate::mcp::run::agent::Launch>,
     cancel: &ide_core::CancellationToken,
+    elevation_password: Option<ide_core::elevated::ElevationPassword>,
 ) -> IdeResult<RunInfo> {
     if cancel.is_cancelled() {
         return Err(IdeError::cancelled());
@@ -731,6 +800,7 @@ async fn start_inner(
                     conda: None,
                     direct_stop: None,
                     plugin_authorized: true,
+                    elevation_password: elevation_password.clone(),
                 },
                 client,
                 sink,
@@ -768,6 +838,7 @@ async fn start_inner(
                 conda: None,
                 direct_stop: None,
                 plugin_authorized,
+                elevation_password: elevation_password.clone(),
             };
             project.require_trust()?;
             let started = host.processes.start_tapped(
@@ -796,13 +867,17 @@ async fn start_inner(
     }
     let mut config = config;
     let (root, settings, fallback) = settings_for(host, &project, &mut config)?;
-    // A CMake profile's toolchain environment: its script or vcvarsall can take seconds the first time.
-    if super::build::cmake_toolchain_of(&config).is_some() {
+    // A CMake profile's toolchain environment: its script or vcvarsall can take seconds the first
+    // time. A Docker toolchain's launch runs in its container, so the binary it built is there.
+    if let Some(name) = super::build::cmake_toolchain_of(&config).map(|n| n.unwrap_or_default().to_owned()) {
         let mut applied = config.clone();
         let tool_settings = settings.clone();
+        let docker_dir = host.data_dir.clone();
+        let project_root = root.clone();
         config = host
             .blocking(move || {
                 super::build::apply_cmake_toolchain(&mut applied, &tool_settings)?;
+                super::build::wrap_cmake_container(&mut applied, &project_root, &tool_settings, &name, &docker_dir)?;
                 Ok(applied)
             })
             .await?;
@@ -813,7 +888,10 @@ async fn start_inner(
     // Maven home) keeps the launcher that was current then; re-resolving at launch is
     // what makes the setting take effect without reopening the project.
     if config.kind == "maven" {
-        ide_sdk::apply::prepare_maven_run(&mut config, root, &settings);
+        let primary =
+            fallback.as_deref().map(|p| (p, ide_workspace::SettingsStore::load(&host.config_dir, Some(p)).effective()));
+        let primary = primary.as_ref().map(|(p, settings)| (*p, settings));
+        ide_sdk::apply::prepare_maven_run_in(&mut config, root, primary, &settings);
     } else if matches!(config.kind.as_str(), "gradle" | "tomcat" | "junit") {
         ide_sdk::apply::apply_to_run_configs_in(
             std::slice::from_mut(&mut config),
@@ -867,12 +945,16 @@ async fn start_inner(
             return Err(IdeError::invalid("This Tomcat configuration is already running"));
         }
         let (root, cache) = (root.clone(), project.cache_dir.clone());
-        config = tokio::task::spawn_blocking(move || {
-            ide_run::tomcat::prepare(&root, &cache, &mut config)?;
-            Ok::<_, IdeError>(config)
+        let note;
+        (config, note) = tokio::task::spawn_blocking(move || {
+            let note = ide_run::tomcat::prepare(&root, &cache, &mut config)?;
+            Ok::<_, IdeError>((config, note))
         })
         .await
         .map_err(|e| IdeError::internal(e.to_string()))??;
+        if let Some(note) = note {
+            on_output(OutputChunk::System { text: format!("{note}\n") });
+        }
     }
     // An Android App configuration builds with Gradle before its process starts: this reads the
     // console from here on, so whatever runs Gradle below reports its errors.
@@ -940,11 +1022,14 @@ async fn start_inner(
             })
             .await?;
     }
-    if config.kind == "go" && config.extras.params.get("scope").is_some_and(|s| s == "file") {
+    if config.kind == "go" {
         let root = project.root.clone();
         config = host
             .blocking(move || {
-                ide_run::go::prepare_test_file(&root, &mut config)?;
+                ide_sdk::go::check_run_sdk(&root, &config)?;
+                if config.extras.params.get("scope").is_some_and(|s| s == "file") {
+                    ide_run::go::prepare_test_file(&root, &mut config)?;
+                }
                 Ok(config)
             })
             .await?;
@@ -1008,6 +1093,7 @@ async fn start_inner(
         conda,
         direct_stop,
         plugin_authorized,
+        elevation_password,
     };
     project.require_trust()?;
     if config.kind == "r"
@@ -1044,10 +1130,18 @@ async fn start_inner(
         }
         None => on_output,
     };
-    let started =
-        host.processes.start_tapped(&project.root, &config, &options, client, sink, Box::new(move |c| on_output(c)))?;
+    // A conda environment's `activate.d` scripts run before the program starts.
+    // F6：start_tapped 经 blocking 执行后仍需落盘 run 输出与收尾日志。
+    let log_config = config.clone();
+    let log_root = project.root.clone();
+    let processes = host.processes.clone();
+    let started = host
+        .blocking(move || {
+            processes.start_tapped(&project.root, &config, &options, client, sink, Box::new(move |c| on_output(c)))
+        })
+        .await?;
     remember_run_output(started.id, &output_buffer);
-    finalize_run_log(host, started.id, &config, &project.root, &pending_log);
+    finalize_run_log(host, started.id, &log_config, &log_root, &pending_log);
     Ok(started)
 }
 
@@ -1359,7 +1453,7 @@ mod ownership_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn maven_reactor_run_completes_and_returns_module_reports() {
         let temp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(temp.path()).unwrap().join("project");
+        let root = ide_core::canonicalize(temp.path()).unwrap().join("project");
         std::fs::create_dir_all(root.join("child")).unwrap();
         std::fs::write(
             root.join("pom.xml"),
@@ -1556,6 +1650,47 @@ mod ownership_tests {
         assert!(configs.is_empty(), "{configs:?}");
     }
 
+    #[test]
+    fn linked_projects_of_any_kind_are_detected_at_any_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for (dir, file, text) in [
+            ("web", "package.json", r#"{"scripts":{"start":"ng serve"}}"#),
+            ("src/main/resources/webapp", "package.json", r#"{"scripts":{"start":"ng serve"}}"#),
+            ("a/b/c/d/py", "manage.py", ""),
+            ("a/b/c/d/rust", "Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"),
+            ("a/b/c/d/make", "Makefile", "all:\n\ttrue\n"),
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(file), text).unwrap();
+        }
+        let mut settings = ide_core::settings::Settings::default();
+        let dirs = |settings: &ide_core::settings::Settings| -> Vec<String> {
+            let configs = detected_and_saved(root, settings, &[], &[]);
+            let mut dirs: Vec<_> = configs
+                .iter()
+                .filter_map(|c| c.cwd.as_deref())
+                .map(|d| d.to_string_lossy().replace('\\', "/"))
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            dirs
+        };
+        assert_eq!(dirs(&settings), ["web"]);
+        let linkable = |dir: &str| {
+            let configs = ide_run::detect_linkable(root, &root.join(dir), &settings.cmake, &[]);
+            configs.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        assert_eq!(linkable("src/main/resources/webapp"), ["npm:src/main/resources/webapp:start"]);
+        assert!(linkable("a/b/c").is_empty());
+        let all = ["a/b/c/d/make", "a/b/c/d/py", "a/b/c/d/rust", "src/main/resources/webapp", "web"];
+        // Missing folders and ones outside the project add nothing.
+        settings.project_structure.linked_projects = all.iter().chain(&["gone", "../x"]).map(|d| (*d).into()).collect();
+        assert_eq!(dirs(&settings), all);
+        let starts = detected_and_saved(root, &settings, &[], &[]).iter().filter(|c| c.id == "npm:web:start").count();
+        assert_eq!(starts, 1);
+    }
+
     /// #4066: a build linked explicitly is detected beyond the folder search depth.
     #[test]
     fn linked_builds_are_detected_at_any_depth() {
@@ -1682,7 +1817,7 @@ mod ownership_tests {
 
         // A POM linked from outside the project folder (an extra content root).
         let (temp, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let external = dunce::canonicalize(outside.path()).unwrap().join("svc");
+        let external = ide_core::canonicalize(outside.path()).unwrap().join("svc");
         std::fs::create_dir_all(&external).unwrap();
         std::fs::write(external.join("pom.xml"), BOOT_POM).unwrap();
         let mut settings = ide_core::settings::Settings::default();
@@ -1696,7 +1831,7 @@ mod ownership_tests {
     #[test]
     fn cmake_configs_skips_unrelated_language_detectors() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = ide_core::canonicalize(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join("cpp_mod")).unwrap();
         std::fs::write(root.join("cpp_mod/CMakeLists.txt"), "cmake_minimum_required(VERSION 3.16)\nproject(cpp_mod)\n")
             .unwrap();
@@ -1716,7 +1851,7 @@ mod ownership_tests {
     #[test]
     fn detected_configs_skip_excluded_folders_and_nested_worktrees() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = ide_core::canonicalize(tmp.path()).unwrap();
 
         // Main nested repo with a CMake project.
         let app = root.join("app");
@@ -1886,10 +2021,12 @@ ide_command::domain!(
     run_configs,
     run_container_path,
     run_container_xdebug,
+    run_linkable_configs,
     run_list,
     run_resize,
     run_save_configs,
     run_start,
+    run_start_elevated,
     run_stdin,
     run_stop,
     run_without_derived,

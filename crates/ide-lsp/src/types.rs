@@ -351,6 +351,10 @@ pub struct SemanticTokens {
     pub data: Vec<u32>,
     pub token_types: Vec<String>,
     pub token_modifiers: Vec<String>,
+    /// The server can't send the whole file's tokens (gopls refuses files over 100 KB): `data`
+    /// is empty, and the editor asks `lsp_semantic_tokens_range` for the lines it shows.
+    #[serde(default)]
+    pub by_range: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
@@ -792,6 +796,16 @@ pub struct CallHierarchy {
     pub root: Option<HierarchyItem>,
     pub items: Vec<HierarchyItem>,
     pub incomplete: Option<ReferencesIncomplete>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHierarchy {
+    /// The type the hierarchy is for; `None` when the server prepared several at the position.
+    #[serde(default)]
+    #[specta(optional)]
+    pub root: Option<HierarchyItem>,
+    pub items: Vec<HierarchyItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]

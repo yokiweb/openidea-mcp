@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.tr.md">Türkçe</a> · Русский · <a href="README.ja.md">日本語</a> · <a href="README.ar.md">العربية</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.az.md">Azərbaycanca</a> · Русский · <a href="README.ja.md">日本語</a> · <a href="README.ar.md">العربية</a>
 </p>
 
 <p align="center">
@@ -68,7 +68,7 @@ IDEA глубже анализирует Python-код, поэтому к мом
 для тем оформления, тем значков и языков писать код не нужно.
 
 Плагины можно установить в разделе «Настройки › Плагины» (Settings › Plugins) или создать собственный командой
-`openidea-plugin new`. См. [руководство по созданию плагинов OpenIDEA](https://openidea.sh/en/plugins).
+`openidea-plugin new`. См. [руководство по созданию плагинов OpenIDEA](https://openidea.sh/en/plugins/overview).
 API плагинов пока доступен в предварительной версии.
 
 ## Сообщество
@@ -78,9 +78,9 @@ API плагинов пока доступен в предварительной
 
   <img src=".github/assets/qq-group-qr.png" alt="QR-код группы OpenIDEA в QQ" width="200">
 
-- Группа WeChat: отсканируйте QR-код, чтобы присоединиться.
+- Добавьте нас в друзья по QR-коду в WeChat, и мы пригласим вас в группу.
 
-  <img src=".github/assets/wechat-group-8.png" alt="QR-код группы WeChat" width="200">
+  <img src=".github/assets/wechat-contact.png" alt="QR-код для добавления в друзья в WeChat" width="200">
 
 - Как внести вклад: см. [CONTRIBUTING.md](CONTRIBUTING.md) и [документацию для участников проекта](https://openidea.sh/en/contribute/setup).
 

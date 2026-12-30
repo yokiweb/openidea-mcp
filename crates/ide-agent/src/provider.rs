@@ -4,7 +4,7 @@
 
 use crate::{
     AcpImportOutcome, AgentCommandReadOnlyReason, AgentExecutable, AgentExecutables, AgentIcon, AgentProvider,
-    AgentSource, CustomAgentInput, EnvSecrets, GhAuthAccount,
+    AgentSource, ClaudeAuthStatus, CustomAgentInput, EnvSecrets, GhAuthAccount,
 };
 use ide_core::{IdeError, IdeResult};
 use serde::{Deserialize, Serialize};
@@ -101,14 +101,14 @@ fn read_icon(file: &str) -> IdeResult<String> {
 /// `(id, name, driver, command line, sign-in hint)`. npm adapters are pinned so a
 /// session's protocol does not change under the user.
 const BUILTIN: &[(&str, &str, Driver, &[&str], &str)] = &[
-    ("claude", "Claude Code", Driver::Claude, &["claude"], "Run `claude` in a terminal and sign in."),
+    ("claude", "Claude Code", Driver::Claude, &["claude"], "Run `claude auth login` in a terminal."),
     ("codex", "Codex", Driver::Codex, &["codex", "app-server"], "Run `codex login` in a terminal."),
     (
         "claude-acp",
         "Claude Code (ACP)",
         Driver::Acp,
         &["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.97.0"],
-        "Run `claude` in a terminal and sign in.",
+        "Run `claude auth login` in a terminal.",
     ),
     (
         "codex-acp",
@@ -122,7 +122,7 @@ const BUILTIN: &[(&str, &str, Driver, &[&str], &str)] = &[
         "DeepSeek Harness",
         Driver::Acp,
         &["dsh", "--profile", "acp"],
-        "Run `dsh` in a terminal and sign in.",
+        "Run `dsh --profile web` in a terminal and sign in.",
     ),
     ("gemini", "Gemini CLI", Driver::Acp, &["gemini", "--experimental-acp"], "Run `gemini` in a terminal and sign in."),
     (
@@ -139,13 +139,14 @@ const BUILTIN: &[(&str, &str, Driver, &[&str], &str)] = &[
     ("qodercn", "Qoder CN", Driver::Acp, &["qoderclicn", "--acp"], "Run `qoderclicn login` in a terminal."),
     ("codebuddy", "CodeBuddy Code", Driver::Acp, &["codebuddy", "--acp"], "Run `codebuddy` in a terminal and sign in."),
     ("kimi", "Kimi CLI", Driver::Acp, &["kimi", "acp"], "Run `kimi` in a terminal and sign in."),
+    ("trae", "TRAE CLI", Driver::Acp, &["traecli", "acp", "serve"], "Run `traecli` in a terminal and sign in."),
     ("goose", "Goose", Driver::Acp, &["goose", "acp"], "Run `goose configure` in a terminal."),
     ("auggie", "Auggie", Driver::Acp, &["auggie", "--acp"], "Run `auggie login` in a terminal."),
     ("kiro", "Kiro", Driver::Acp, &["kiro-cli", "acp"], "Run `kiro-cli login` in a terminal."),
     ("vibe", "Mistral Vibe", Driver::Acp, &["vibe-acp"], "Run `vibe` in a terminal and sign in."),
     ("omp", "OMP", Driver::Acp, &["omp", "acp"], "Run `omp` in a terminal and sign in."),
     ("hermes", "Hermes Agent", Driver::Acp, &["hermes", "acp"], "Run `hermes model` in a terminal."),
-    ("antigravity-acp", "Google Antigravity", Driver::Acp, &["agy", "acp"], "Run `agy acp --login` in a terminal."),
+    ("antigravity-acp", "Google Antigravity", Driver::Acp, &["agy", "acp"], "Run `agy login` in a terminal."),
     ("jcode", "Jcode", Driver::Acp, &["jcode", "acp"], "Run `jcode login` in a terminal."),
 ];
 
@@ -302,9 +303,22 @@ impl ProviderSpec {
     /// Resolves the executable, arguments, and environment to run this agent's interactive
     /// sign-in flow directly in an IDE PTY without shell quoting.
     pub(crate) fn login_launch(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> IdeResult<LoginLaunch> {
-        let mut launch = self.resolve_login(cwd, terminal_auth_args, true).ok_or_else(|| {
-            IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", self.name))
-        })?;
+        self.login_launch_with_host(cwd, terminal_auth_args, None)
+    }
+
+    /// Like `login_launch`, with an optional GitHub Enterprise host for `copilot login --host`.
+    pub(crate) fn login_launch_with_host(
+        &self,
+        cwd: &Path,
+        terminal_auth_args: Option<&[String]>,
+        enterprise_host: Option<&str>,
+    ) -> IdeResult<LoginLaunch> {
+        let enterprise_host =
+            enterprise_host.map(str::trim).filter(|host| !host.is_empty()).map(enterprise_host_url).transpose()?;
+        let mut launch =
+            self.resolve_login(cwd, terminal_auth_args, true, enterprise_host.as_deref()).ok_or_else(|| {
+                IdeError::unavailable(format!("{} cannot be signed in directly from OpenIDEA", self.name))
+            })?;
         let mut env = launch.env.into_iter().collect();
         crate::node_runtime::prepare(&self.name, &mut launch.program, &mut launch.args, &mut env, cwd)?;
         launch.env = env.into_iter().collect();
@@ -316,6 +330,7 @@ impl ProviderSpec {
         cwd: &Path,
         terminal_auth_args: Option<&[String]>,
         pick_newest: bool,
+        enterprise_host: Option<&str>,
     ) -> Option<LoginLaunch> {
         let search = ide_core::tool_path::search_path();
         let resolve_exe = |cmd: &str, env: &[(String, String)]| -> Option<PathBuf> {
@@ -329,7 +344,7 @@ impl ProviderSpec {
         };
 
         if let Some((separate_cmd, separate_args)) = match self.base_id() {
-            "claude-acp" => Some(("claude", &[][..])),
+            "claude-acp" => Some(("claude", &["auth", "login"][..])),
             "codex-acp" => Some(("codex", &["login"][..])),
             "vibe" => Some(("vibe", &[][..])),
             _ => None,
@@ -345,7 +360,7 @@ impl ProviderSpec {
         if let Some(builtin) = builtin_spec(self.base_id())
             && !(matches!(self.source, AgentSource::Registry { .. }) && registry_uses_separate_binary(self))
         {
-            let args = terminal_auth_args
+            let mut args = terminal_auth_args
                 .filter(|_| matches!(self.source, AgentSource::Registry { .. }))
                 .map(<[String]>::to_vec)
                 .or_else(|| builtin_login_args(&builtin))?;
@@ -353,6 +368,12 @@ impl ProviderSpec {
             let program = resolve_exe(&resolved.command, &resolved.env)?;
             let mut env: BTreeMap<String, String> = resolved.env.into_iter().collect();
             if is_copilot_provider(self.base_id()) {
+                if let Some(host) = enterprise_host
+                    && args.first().is_some_and(|arg| arg == "login")
+                {
+                    args.push("--host".into());
+                    args.push(host.to_owned());
+                }
                 for key in AMBIENT_COPILOT_AUTH_VARS {
                     env.insert(key.to_owned(), String::new());
                 }
@@ -366,8 +387,31 @@ impl ProviderSpec {
         Some(LoginLaunch { program, args, env: resolved.env.into_iter().collect() })
     }
 
+    /// Asks Claude Code which account its sessions use, with the executable and environment
+    /// Sign In runs. `None` when that is unknown, and with a model service, whose key sessions
+    /// use instead of the account.
+    pub(crate) fn claude_auth_status(&self, cwd: &Path) -> Option<ClaudeAuthStatus> {
+        if self.base_id() != "claude" || self.service.is_some() {
+            return None;
+        }
+        let mut launch = self.resolve_login(cwd, None, true, None)?;
+        launch.args = vec!["auth".into(), "status".into()];
+        let mut env = launch.env.into_iter().collect();
+        crate::node_runtime::prepare(&self.name, &mut launch.program, &mut launch.args, &mut env, cwd).ok()?;
+        let mut cmd = std::process::Command::new(&launch.program);
+        cmd.args(&launch.args).current_dir(cwd).envs(ide_core::process::shell_env_in(cwd)).envs(env);
+        ide_core::process::prepare_tool(&mut cmd, None);
+        let out = crate::native::bounded_command_output(
+            ide_core::process::own_group(&mut cmd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        )?;
+        out.status.success().then(|| parse_claude_auth_status(&out.stdout)).flatten()
+    }
+
     pub(crate) fn can_sign_in(&self, cwd: &Path, terminal_auth_args: Option<&[String]>) -> bool {
-        self.resolve_login(cwd, terminal_auth_args, false).is_some()
+        self.resolve_login(cwd, terminal_auth_args, false, None).is_some()
     }
 
     /// The installs Executable offers (`managed`: the copy OpenIDEA installed, whether or not
@@ -379,7 +423,7 @@ impl ProviderSpec {
         terminal_auth_args: Option<&[String]>,
     ) -> AgentExecutables {
         let login_program = self
-            .resolve_login(cwd, terminal_auth_args, true)
+            .resolve_login(cwd, terminal_auth_args, true, None)
             .map(|launch| launch.program.to_string_lossy().into_owned());
         let Some(builtin) = builtin_spec(self.base_id()) else {
             return AgentExecutables { installs: vec![], login_program };
@@ -389,7 +433,7 @@ impl ProviderSpec {
         auto.command = builtin.command.clone();
         auto.managed_cli = managed.as_deref().and_then(Path::to_str).map(str::to_owned);
         let auto = auto.resolve_launch(cwd, false, true).command;
-        let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let real = |p: &Path| ide_core::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let auto = real(Path::new(&auto));
         let dirs = if builtin.driver == Driver::Codex {
             codex_install_dirs(&self.env, cwd)
@@ -429,6 +473,17 @@ pub struct LoginLaunch {
     pub env: BTreeMap<String, String>,
 }
 
+fn parse_claude_auth_status(stdout: &[u8]) -> Option<ClaudeAuthStatus> {
+    let status: Value = serde_json::from_slice(stdout).ok()?;
+    let text =
+        |key: &str| status.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    Some(ClaudeAuthStatus {
+        signed_in: status.get("loggedIn")?.as_bool()?,
+        email: text("email"),
+        organization: text("orgName"),
+    })
+}
+
 fn builtin_login_args(builtin: &ProviderSpec) -> Option<Vec<String>> {
     let prefix = format!("Run `{}", builtin.command);
     let rest = builtin.login_hint.strip_prefix(&prefix)?.strip_prefix([' ', '`']);
@@ -444,6 +499,31 @@ fn builtin_login_args(builtin: &ProviderSpec) -> Option<Vec<String>> {
 
 const AMBIENT_COPILOT_AUTH_VARS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
 static PREFER_STORED_COPILOT_AUTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Normalizes a GitHub Enterprise Cloud with data residency host (`*.ghe.com`)
+/// to the `https://host` form `copilot login --host` expects.
+fn enterprise_host_url(raw: &str) -> IdeResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let host = if let Some(host) = lower.strip_prefix("https://") {
+        host
+    } else if lower.starts_with("http://") {
+        return Err(IdeError::invalid("GitHub Enterprise host must use https://"));
+    } else {
+        lower.as_str()
+    };
+    let valid_host = host.len() > ".ghe.com".len()
+        && host.ends_with(".ghe.com")
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+    if !valid_host {
+        return Err(IdeError::invalid(
+            "Enter a GitHub Enterprise host such as https://example.ghe.com (a *.ghe.com host)",
+        ));
+    }
+    Ok(format!("https://{host}"))
+}
 
 pub(crate) fn is_copilot_provider(id: &str) -> bool {
     id == "copilot" || id.starts_with("copilot-")
@@ -700,7 +780,7 @@ fn render_login_hint(spec: &ProviderSpec, program: &Path, on_path: Option<&Path>
         return spec.login_hint.clone();
     };
     let same_path = |a: &Path, b: &Path| {
-        a == b || dunce::canonicalize(a).ok().zip(dunce::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+        a == b || ide_core::canonicalize(a).ok().zip(ide_core::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
     };
     if on_path.is_some_and(|path| same_path(path, program)) {
         return spec.login_hint.clone();
@@ -1559,7 +1639,7 @@ mod tests {
         assert!(!is_builtin("antigravity-acp"));
         let info = describe(&spec);
         assert_eq!((info.name.as_str(), info.command.as_str()), ("Google Antigravity", "agy acp"));
-        assert_eq!(info.login_hint.as_deref(), Some("Run `agy acp --login` in a terminal."));
+        assert_eq!(info.login_hint.as_deref(), Some("Run `agy login` in a terminal."));
         assert!(info.command_editable);
         assert_eq!(info.additional_args, Some(vec![]));
     }
@@ -1621,10 +1701,10 @@ mod tests {
         .unwrap();
         let cli_reg = load(Some(dir.path()), None).into_iter().find(|s| s.id == "antigravity-acp").unwrap();
         assert_eq!(cli_reg.source, AgentSource::Registry { version: "1.5.32".into(), update: None });
-        assert_eq!(cli_reg.login_hint, "Run `agy acp --login` in a terminal.");
+        assert_eq!(cli_reg.login_hint, "Run `agy login` in a terminal.");
         let cli_login = cli_reg.login_launch(dir.path(), None).unwrap();
         assert_eq!(cli_login.program, cli_bin);
-        assert_eq!(cli_login.args, ["acp", "--login"]);
+        assert_eq!(cli_login.args, ["login"]);
 
         std::fs::remove_file(dir.path().join("antigravity-acp.toml")).unwrap();
         let builtin = load(Some(dir.path()), None).into_iter().find(|s| s.id == "antigravity-acp").unwrap();
@@ -1681,10 +1761,14 @@ mod tests {
             assert!(builtin_login_args(&spec).is_some(), "{}: {}", spec.id, spec.login_hint);
         }
         let args = |id: &str| builtin_login_args(&builtin_spec(id).unwrap()).unwrap();
+        // Bare `claude` opens a session that never exits when an account is already signed in.
+        assert_eq!(args("claude"), ["auth", "login"]);
         assert_eq!(args("copilot"), ["login"]);
         assert_eq!(args("goose"), ["configure"]);
         assert_eq!(args("hermes"), ["model"]);
-        assert_eq!(args("antigravity-acp"), ["acp", "--login"]);
+        assert_eq!(args("antigravity-acp"), ["login"]);
+        // dsh requires an explicit profile; bare `dsh` exits with an error.
+        assert_eq!(args("deepseek-harness"), ["--profile", "web"]);
         assert!(args("qwen").is_empty());
     }
 
@@ -2556,6 +2640,12 @@ github.com
         assert_eq!(launch.env.get("GITHUB_TOKEN").map(String::as_str), Some(""));
         assert_eq!(launch.env.get("GH_TOKEN").map(String::as_str), Some(""));
         assert_eq!(launch.env.get("COPILOT_GITHUB_TOKEN").map(String::as_str), Some(""));
+
+        let enterprise = spec.login_launch_with_host(dir.path(), None, Some(" Example.GHE.COM/ ")).unwrap();
+        assert_eq!(enterprise.args, ["login", "--host", "https://example.ghe.com"]);
+        assert_eq!(enterprise.env.get("GITHUB_TOKEN").map(String::as_str), Some(""));
+        assert!(spec.login_launch_with_host(dir.path(), None, Some("https://github.com")).is_err());
+        assert!(spec.login_launch_with_host(dir.path(), None, Some("http://example.ghe.com")).is_err());
     }
 
     #[cfg(unix)]
@@ -2728,7 +2818,7 @@ github.com
         assert_eq!(work.base.as_deref(), Some("claude"));
         assert!(!work.can_duplicate && !work.can_check_cli_update && !work.command_editable);
         assert_eq!(work.command_read_only_reason, Some(AgentCommandReadOnlyReason::CustomAgent));
-        assert_eq!(work.login_hint.as_deref(), Some("Run `claude` in a terminal and sign in."));
+        assert_eq!(work.login_hint.as_deref(), Some("Run `claude auth login` in a terminal."));
         let claude = info("claude");
         assert!(claude.can_duplicate && claude.base.is_none());
         let mine = info("mine");
@@ -2749,8 +2839,65 @@ github.com
         assert!(spec.can_sign_in(dir.path(), None));
         let launch = spec.login_launch(dir.path(), None).unwrap();
         assert_eq!(launch.program, bin);
-        assert!(launch.args.is_empty());
+        assert_eq!(launch.args, ["auth", "login"]);
         assert_eq!(launch.env.get("CLAUDE_CONFIG_DIR").map(String::as_str), Some("/home/me/.claude-work"));
+    }
+
+    #[test]
+    fn claude_auth_status_needs_only_the_signed_in_flag() {
+        let parse =
+            |text: &str| parse_claude_auth_status(text.as_bytes()).map(|s| (s.signed_in, s.email, s.organization));
+        assert_eq!(
+            parse(r#"{"loggedIn": true, "email": "alice@example.com", "orgName": "Example"}"#),
+            Some((true, Some("alice@example.com".into()), Some("Example".into())))
+        );
+        assert_eq!(parse(r#"{"loggedIn": true, "authMethod": "api_key", "email": null}"#), Some((true, None, None)));
+        assert_eq!(parse(r#"{"loggedIn": true, "email": " ", "orgName": 1}"#), Some((true, None, None)));
+        assert_eq!(parse(r#"{"loggedIn": false}"#), Some((false, None, None)));
+        for unknown in ["", "Not logged in", "[]", r#"{"email": "alice@example.com"}"#, r#"{"loggedIn": "yes"}"#] {
+            assert!(parse(unknown).is_none(), "{unknown}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_auth_status_asks_the_agents_own_executable_and_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\n[ \"$*\" = \"auth status\" ] || exit 2\n\
+             printf '{\"loggedIn\": true, \"email\": \"%s\"}' \"$CLAUDE_CONFIG_DIR\"\nexit \"${STATUS_EXIT:-0}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let command = format!("command = {:?}\n", bin.to_string_lossy());
+        write_agent(dir.path(), "claude", &format!("driver = \"claude\"\n{command}"));
+        write_agent(dir.path(), "work", "base = \"claude\"\n[env]\nCLAUDE_CONFIG_DIR = \"/work\"\n");
+        write_agent(
+            dir.path(),
+            "failing",
+            "base = \"claude\"\n[env]\nCLAUDE_CONFIG_DIR = \"/work\"\nSTATUS_EXIT = \"1\"\n",
+        );
+        write_agent(dir.path(), "qwen", &format!("driver = \"acp\"\n{command}"));
+        let status = |id: &str| spec_of(dir.path(), id).unwrap().claude_auth_status(dir.path());
+        let work = status("work").expect("status");
+        assert!(work.signed_in);
+        assert_eq!(work.email.as_deref(), Some("/work"));
+        assert!(status("failing").is_none(), "a non-zero exit is unknown");
+        assert!(status("qwen").is_none(), "only Claude Code is asked");
+
+        let mut with_service = spec_of(dir.path(), "work").unwrap();
+        with_service.service = Some(ide_ai::ResolvedModel {
+            protocol: ide_ai::AiProtocol::Anthropic,
+            base_url: "https://example.org".into(),
+            api_key: Some("test-key".into()),
+            model: "custom/model".into(),
+            overrides: Default::default(),
+            siblings: Vec::new(),
+        });
+        assert!(with_service.claude_auth_status(dir.path()).is_none(), "sessions use the service's key");
     }
 
     #[cfg(unix)]

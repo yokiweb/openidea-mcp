@@ -40,6 +40,7 @@ describe("languages settings", () => {
         jdtlsJdk: " /opt/jdk-25 ",
         maven: {
           runnerJre: " /opt/jdk-21 ",
+          vmOptions: " -Xmx4g ",
           home: " /opt/maven ",
           daemon: "yes",
           mvndHome: " /opt/mvnd ",
@@ -63,6 +64,7 @@ describe("languages settings", () => {
     expect(v.java.jdtlsJdk).toBe("/opt/jdk-25");
     expect(v.java.maven).toEqual({
       runnerJre: "/opt/jdk-21",
+      vmOptions: "-Xmx4g",
       home: "/opt/maven",
       userSettings: "",
       toolchains: "",
@@ -479,6 +481,7 @@ describe("language pages", () => {
       "All Interpreters",
       "Dependencies",
       "Docstrings",
+      "External Documentation",
       "Testing",
       "Profiler",
       "Ruff",
@@ -488,6 +491,7 @@ describe("language pages", () => {
       "python.interpreters",
       "python.interpreter",
       "python.docstrings",
+      "python.externalDocumentation",
       "python.testing",
       "python.profiler",
       "python.ruff",

@@ -39,6 +39,7 @@ import { offsetToPos, textEditsToChanges } from "./positions";
 import { tx, txTemplate } from "@/platform/i18n";
 import { showHint } from "./hint";
 import { openPopup, type ReformatOptions } from "./popupStore";
+import { reformatChangedTextOnly, setReformatChangedTextOnly } from "./reformatScope";
 
 export interface FormatResult {
   applied: boolean;
@@ -58,11 +59,16 @@ const NOTHING: FormatResult = { applied: false, changes: 0, lines: 0 };
  */
 export const formatAsFile = Facet.define<string, string | null>({ combine: (paths) => paths[0] ?? null });
 
-/**
- * Local clean-ups Optimize Imports runs on a `formatAsFile` text after the server's edits, or in
- * their place when the server cannot organize it.
- */
-export const snapshotImportsCleanup = Facet.define<(state: EditorState) => TransactionSpec | null>();
+/** How Optimize Imports treats a `formatAsFile` text beyond the server's edits. */
+export interface SnapshotImports {
+  /** While it returns a reason, the text is incomplete: the server is not asked, and the reason is shown. */
+  incomplete?: (state: EditorState) => string | null;
+  /** Local clean-up of what the server organized. */
+  cleanUp?: (state: EditorState) => TransactionSpec | null;
+  /** Local organizing in place of the server, when it is not asked or cannot do it. */
+  organize?: (state: EditorState) => TransactionSpec | null;
+}
+export const snapshotImports = Facet.define<SnapshotImports>();
 
 /** Lines of the new document touched by `changes` (given against `doc`), as IDEA counts "Formatted N lines". */
 export function formattedLines(doc: Text, changes: readonly { from: number; to: number; insert: string }[]): number {
@@ -501,8 +507,15 @@ function contributedFormatChanges(
 export async function vcsChangedRanges(
   target: EditorView | DocumentAttachment,
 ): Promise<Array<{ from: number; to: number }>> {
+  return (await trackedChangedRanges(target)) ?? [];
+}
+
+/** {@link vcsChangedRanges}, but null for a file outside version control. */
+async function trackedChangedRanges(
+  target: EditorView | DocumentAttachment,
+): Promise<Array<{ from: number; to: number }> | null> {
   const path = "context" in target ? target.path : docOf(target)?.path;
-  if (!path) return [];
+  if (!path) return null;
   // The hunks are computed against the backend's copy of the text.
   if ("context" in target) await target.synced();
   else await whenSynced(target);
@@ -510,12 +523,24 @@ export async function vcsChangedRanges(
   try {
     hunks = await call(commands.vcsLineHunks(path));
   } catch {
-    return [];
+    return null;
   }
   const doc = "context" in target ? target.contents() : target.state.doc;
   return hunks
     .filter((h) => h.lines > 0 && h.start < doc.lines)
     .map((h) => ({ from: doc.line(h.start + 1).from, to: doc.line(Math.min(h.start + h.lines, doc.lines)).to }));
+}
+
+/**
+ * Reformat Code (⌥⌘L), as IDEA's: the selection, else the lines changed since the last commit when
+ * "Only VCS changed text" was last chosen (a file outside version control in full), else the file.
+ */
+export async function reformatCode(view: EditorView): Promise<FormatResult> {
+  if (view.state.selection.main.empty && reformatChangedTextOnly()) {
+    const ranges = await trackedChangedRanges(view);
+    if (ranges) return formatDocument(view, { explicit: true, selectionOnly: false, ranges });
+  }
+  return formatDocument(view, { explicit: true });
 }
 
 /** The dialog's last choices, as IDEA remembers them. */
@@ -555,7 +580,7 @@ export async function reformatDialog(
     hasVcsChanges: changed.length > 0,
     canOptimizeImports: !contributedAt(view.state, CONTRIBUTED_FORMAT, 0),
     canRearrange: !!steps.rearrange,
-    initial: lastOptions,
+    initial: { ...lastOptions, changedTextOnly: reformatChangedTextOnly() },
     onRun: (options) =>
       void (async () => {
         lastOptions = {
@@ -564,8 +589,9 @@ export async function reformatDialog(
           selectionOnly: sel.empty ? lastOptions.selectionOnly : options.selectionOnly,
           // As IDEA: remembered only when the choice was offered and Selected text wasn't taken.
           changedTextOnly:
-            options.selectionOnly || !changed.length ? lastOptions.changedTextOnly : options.changedTextOnly,
+            options.selectionOnly || !changed.length ? reformatChangedTextOnly() : options.changedTextOnly,
         };
+        setReformatChangedTextOnly(lastOptions.changedTextOnly);
         view.focus();
         if (options.optimizeImports) await steps.optimizeImports(view);
         const wholeFile = !options.selectionOnly && !options.changedTextOnly;

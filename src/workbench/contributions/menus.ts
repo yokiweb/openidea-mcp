@@ -1,3 +1,4 @@
+import type { EditorView } from "@codemirror/view";
 import type { BuildTool } from "@/bindings";
 import { getContext } from "@/platform/context";
 import { tx } from "@/platform/i18n";
@@ -95,6 +96,7 @@ export type ContextMenuId =
   | "projectView"
   | "editorTab"
   | "changes"
+  | "gitLogChanges"
   | "problems"
   | "searchResults"
   | "editorGutter"
@@ -138,9 +140,17 @@ export interface ProjectViewMenuContext {
   nodes: { id: string; kind: "file" | "directory" | "virtualFolder"; path?: string }[];
 }
 
+/** A file (absolute path) as it was in a commit; `null`: deleted there. */
+export interface RevisionFile {
+  path: string;
+  revision: string | null;
+}
+
 export interface MenuGroupContext {
   /** Files / directories the menu is for (absolute paths; a virtual URI for virtual documents). */
   paths: string[];
+  /** Git Log changed files: every file the menu is for, also those the commit deleted (`revision: null`). */
+  revisions?: readonly RevisionFile[];
   /** Per path: whether it is a directory (project view). */
   dirs?: boolean[];
   projectView?: ProjectViewMenuContext;
@@ -148,6 +158,8 @@ export interface MenuGroupContext {
   projectTypes?: readonly ProjectType[];
   /** The document text, when the menu is for an open document. */
   text?: string;
+  /** The editor whose gutter was clicked. A preview and a tab can show the same path. */
+  gutterView?: EditorView;
   /** Editor menu: 0-based caret line; gutter menu: the clicked line. */
   line?: number;
   /** Copy Path/Reference… in the editor: the selection's last line, when it spans several. */
@@ -184,6 +196,8 @@ export interface MenuGroupContribution {
   menus: ContextMenuId[];
   /** Lower first. */
   order?: number;
+  /** Near the top of the `editor` and `projectView` menus instead of among the contributed groups. */
+  top?: boolean;
   /** Accepts project-view selections containing virtual folders without a filesystem target. */
   virtualProjectFolders?: boolean;
   /** Items for this menu (empty for none); called synchronously while the menu is built. */
@@ -208,10 +222,14 @@ function groupsFor(menu: ContextMenuId, ctx: MenuGroupContext): MenuGroupContrib
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id));
 }
 
-/** Contributed items for `menu`, each non-empty group followed by a separator. */
-export function menuGroupItems(menu: ContextMenuId, ctx: MenuGroupContext): MenuItem[] {
+/**
+ * Contributed items for `menu`, each non-empty group followed by a separator. A menu with a place
+ * for the `top` groups asks for them and the `rest` separately.
+ */
+export function menuGroupItems(menu: ContextMenuId, ctx: MenuGroupContext, part?: "top" | "rest"): MenuItem[] {
   const out: MenuItem[] = [];
   for (const g of groupsFor(menu, ctx)) {
+    if (part && !!g.top !== (part === "top")) continue;
     let items: MenuItem[] = [];
     try {
       items = g.items(menu, ctx);
@@ -366,16 +384,21 @@ export function provideVcsScope(fn: typeof vcsScope): () => void {
 // Project view selection, for actions run outside the project view (Find Action,
 // main menu) right after it had focus. Provided by features/project-tree.
 let projectSelection: (() => string[]) | undefined;
+let projectFolders: (() => string[]) | undefined;
 
-export function provideProjectViewSelection(get: () => string[]): () => void {
+export function provideProjectViewSelection(get: () => string[], folders?: () => string[]): () => void {
   projectSelection = get;
+  projectFolders = folders;
   return () => {
-    if (projectSelection === get) projectSelection = undefined;
+    if (projectSelection === get) projectSelection = projectFolders = undefined;
   };
 }
 
 /** Selected project view paths (absolute); empty without a project view. */
 export const projectViewSelection = (): string[] => projectSelection?.() ?? [];
+
+/** The folders among them. */
+export const projectViewFolders = (): string[] => projectFolders?.() ?? [];
 
 // Project view folders whose contents are shown, for plugins that decorate the tree as it
 // opens (the `project-tree-expanded` event). Provided by features/project-tree.

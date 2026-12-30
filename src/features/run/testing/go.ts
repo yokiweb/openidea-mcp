@@ -6,6 +6,8 @@
 import { parseDuration, TestStdout, type TestEvent, type TestOutputParser } from "./types";
 
 const RUN_RE = /^=== (?:RUN|CONT|PAUSE)\s+(\S+)/;
+/** The test whose output follows, when it changes without a RUN or CONT line. */
+const SWITCH_RE = /^=== (?:NAME {2}(\S+)$|ATTR {2}(\S+) \S|ARTIFACTS (\S+) \S)/;
 const RESULT_RE = /^\s*--- (PASS|FAIL|SKIP): (\S+) \(([\d.]+s)\)/;
 const PKG_RE = /^(ok|FAIL|---)\s+(\S+)\s+(?:\(cached\)|([\d.]+s)|\[[^\]]+\])/;
 const LOCATION_RE = /^\s+([\w.-]+\.go):(\d+):/;
@@ -32,6 +34,10 @@ function plainGoParser(): TestOutputParser {
         const path = m[1]!.split("/");
         buffer.push({ type: "start", path });
         current = path;
+        return [];
+      }
+      if ((m = SWITCH_RE.exec(line))) {
+        current = (m[1] ?? m[2] ?? m[3])!.split("/");
         return [];
       }
       if ((m = RESULT_RE.exec(line))) {
@@ -215,6 +221,20 @@ export function goParser(): TestOutputParser {
     },
     end: () => plain.end?.() ?? [],
   };
+}
+
+/** The directories all of a run's packages are in: `example.com/shop/` for `…/shop/cart` and `…/shop/orders/api`. */
+export function sharedPackagePath(packages: readonly string[]): string {
+  if (packages.length < 2) return "";
+  // A package built for a test is named `example.com/shop/cart [example.com/shop/cart.test]`.
+  const paths = packages.map((name) => name.split(" [")[0]!.split("/"));
+  const first = paths[0]!;
+  let shared = 0;
+  while (paths.every((path) => shared < path.length - 1 && path[shared] === first[shared])) shared++;
+  return first
+    .slice(0, shared)
+    .map((directory) => `${directory}/`)
+    .join("");
 }
 
 /** Decode stdout for the console while feeding complete, unsplit JSON records to the test parser. */

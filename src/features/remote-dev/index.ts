@@ -10,13 +10,14 @@ import {
   connectRemote,
   disconnectRemote,
   provideBackendBusyPrompt,
+  provideDevContainerPrompt,
   provideRemoteRetryPrompt,
   stopRemoteBackend,
   switchRemoteTransport,
   upgradeRemoteServer,
   useRemote,
 } from "@/platform/remote";
-import { lazyComponent } from "@/ui";
+import { lazyWhen, lazyComponent } from "@/ui";
 import {
   maybeEditorService,
   notifications,
@@ -29,18 +30,90 @@ import { isStatusItemVisible, setStatusWidgetAvailable, setStatusWidgetVisible }
 import { ask, confirm } from "@/workbench/messages";
 import { tx } from "@/platform/i18n";
 import { confirmLeaveProject, useProject } from "@/platform/project";
-import { ConnectHost } from "./ConnectDialog";
 import { closeChangeLimitsDialog, DevContainerLimitsDialogHost } from "./ChangeLimitsDialog";
 import { installConnectHandoff, showConnect } from "./connectWindow";
-import { installDevContainerNotifications, registerDevContainerBanner, reopenInContainer } from "./container";
+import {
+  askDevContainerRebuild,
+  installDevContainerNotifications,
+  registerDevContainerBanner,
+  reopenInContainer,
+} from "./container";
 import { installDirenvNotifications, reloadEnvironment } from "./environment";
-import { REMOTE_RESOURCES_WIDGET, RemoteResources } from "./RemoteResources";
+import { REMOTE_RESOURCES_WIDGET, canMonitorRemoteHost, refreshRemoteResources, useRemoteResources } from "./resources";
 import { RemoteStatus } from "./RemoteStatus";
 import { ServerMismatchBanner } from "./ServerMismatchBanner";
-import { closeConnectDialog } from "./model";
+import { closeConnectDialog, useConnectDialog } from "./model";
 import { restorePorts, usePorts } from "./ports";
 import { installReconnect, reconnectNow } from "./reconnect";
-import { canMonitorRemoteHost, refreshRemoteResources, useRemoteResources } from "./resources";
+
+const RemoteResources = lazyWhen(
+  () => useRemote((s) => s.session !== null),
+  () => import("./RemoteResources").then((m) => m.RemoteResources),
+);
+
+const ConnectHost = lazyWhen(
+  () => useConnectDialog((s) => s.open),
+  () => import("./ConnectDialog").then((m) => m.ConnectHost),
+);
+
+/** Polls active iroh P2P transport diagnostics into `useRemote.irohLink` while connected. */
+function trackIrohLinkStatus(): () => void {
+  let activeHost: string | null = null;
+  let generation = 0;
+  let earlyTimers: ReturnType<typeof setTimeout>[] = [];
+  let interval: ReturnType<typeof setInterval> | null = null;
+
+  const stop = () => {
+    generation++;
+    for (const t of earlyTimers) clearTimeout(t);
+    earlyTimers = [];
+    if (interval !== null) {
+      clearInterval(interval);
+      interval = null;
+    }
+    activeHost = null;
+  };
+
+  const sync = () => {
+    const { session, lost } = useRemote.getState();
+    const host = session?.target.kind === "iroh" && lost === null ? session.target.host : null;
+    if (host === activeHost) return;
+    stop();
+    if (!host) {
+      if (useRemote.getState().irohLink !== null) useRemote.setState({ irohLink: null });
+      return;
+    }
+    activeHost = host;
+    const run = generation;
+    const poll = () => {
+      void commands
+        .irohLinkStatus()
+        .then((info) => {
+          const cur = useRemote.getState();
+          if (
+            run !== generation ||
+            cur.lost !== null ||
+            cur.session?.target.kind !== "iroh" ||
+            cur.session.target.host !== host
+          )
+            return;
+          useRemote.setState({ irohLink: info });
+        })
+        .catch(() => {});
+    };
+    poll();
+    // Poll quickly right after connect to catch asynchronous UDP hole-punching upgrades (Relay -> Direct).
+    earlyTimers = [1_000, 3_000, 6_000].map((ms) => setTimeout(poll, ms));
+    interval = setInterval(poll, 15_000);
+  };
+
+  sync();
+  const unsubscribe = useRemote.subscribe(sync);
+  return () => {
+    unsubscribe();
+    stop();
+  };
+}
 
 /** Forwarded ports are available while this window is connected to an SSH host, a WSL distribution or a dev container. */
 function trackPortsWindow(): () => void {
@@ -134,7 +207,9 @@ export function activate(): () => void {
         icon: "warning",
       }),
     ),
+    provideDevContainerPrompt((target, signal) => askDevContainerRebuild(target.folder, target.config, signal)),
     trackPortsWindow(),
+    trackIrohLinkStatus(),
     installReconnect(),
     installDirenvNotifications(),
     installDevContainerNotifications(),

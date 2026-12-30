@@ -11,6 +11,7 @@ import {
 } from "react";
 import clsx from "clsx";
 import type { AgentTask } from "@/bindings";
+import { isWorktreeSession } from "./worktreePath";
 import { EDITOR_TAB_MIME, maybeEditorService, type EditorInput } from "@/workbench/contributions";
 import {
   Badge,
@@ -320,9 +321,10 @@ function AgentsDesktopView() {
     const target = row?.querySelector<HTMLButtonElement>("button:not(:disabled)") ?? row;
     target?.focus();
   }, [externalShown]);
-  // Sessions started elsewhere (a terminal, another editor) list on demand (#312).
+  // Sessions started elsewhere (a terminal, another editor) list on demand (#312), always of this
+  // project: the popup has no scope switch, unlike Import Sessions.
   useEffect(() => {
-    if (historyOpen) void refreshExternalSessions();
+    if (historyOpen) void refreshExternalSessions("project");
   }, [historyOpen]);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set(["g:archived"]));
   const [selected, setSelected] = useState<Set<string>>(() => {
@@ -981,7 +983,7 @@ function AgentsDesktopView() {
                   {!n.inComparison && n.task.batch?.label && (
                     <span className={styles.detail}>{n.task.batch.label}</span>
                   )}
-                  {n.task.isolation === "worktree" && (
+                  {isWorktreeSession(n.task, project?.root) && n.task.branch && (
                     <span className={styles.detail}>{branchLabel(n.task.branch)}</span>
                   )}
                   <span className={styles.rowTail}>

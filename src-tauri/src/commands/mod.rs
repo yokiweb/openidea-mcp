@@ -7,6 +7,7 @@
 //! * streaming results use a `Channel<T>` argument; cancellable requests take a
 //!   UI-allocated `RequestId` and are cancelled via `cancel_request`.
 
+pub mod account;
 pub mod android;
 pub mod app;
 pub mod caches;
@@ -63,6 +64,13 @@ macro_rules! adapter {
     (@ty plain [$($p:tt)*] $m:ident $a:ident) => { $($p)*::$m::$a };
     (@ty channel [$($p:tt)*] $m:ident $a:ident) => { tauri::ipc::Channel<$($p)*::$m::$a> };
     (@ret [$($p:tt)*] $m:ident $rt:ident) => { $($p)*::$m::$rt };
+    // A result large enough to matter is noted, with its command, when it is sent to the page.
+    (@out fallible [$($p:tt)*] $m:ident $rt:ident) => { <$($p)*::$m::$rt as $crate::ipc_trace::NoteResult>::Noted };
+    (@out infallible [$($p:tt)*] $m:ident $rt:ident) => { $($p)*::$m::$rt };
+    (@note fallible $name:ident $result:expr) => {
+        $crate::ipc_trace::NoteResult::noted($result, stringify!($name))
+    };
+    (@note infallible $name:ident $result:expr) => { $result };
     (@fn [$($p:tt)*] $name:ident) => { $($p)*::$name };
     (@val $w:ident (inj host)) => { &tauri::Manager::state::<$crate::state::AppState>(&$w).host };
     (@val $w:ident (inj window)) => { $w.label() };
@@ -84,8 +92,9 @@ macro_rules! adapter {
         pub async fn $name(
             window: tauri::Window,
             $($x: $crate::commands::adapter!(@ty $k $pp $m $a)),*
-        ) $(-> $crate::commands::adapter!(@ret $pp $m $rt))? {
-            $crate::commands::adapter!(@fn $pp $name)($($crate::commands::adapter!(@val window $c)),*).await
+        ) $(-> $crate::commands::adapter!(@out $r $pp $m $rt))? {
+            $crate::commands::adapter!(@note $r $name
+                $crate::commands::adapter!(@fn $pp $name)($($crate::commands::adapter!(@val window $c)),*).await)
         }
         $crate::commands::adapter!(@command $pp $name $m);
     };
@@ -98,8 +107,9 @@ macro_rules! adapter {
         pub fn $name(
             window: tauri::Window,
             $($x: $crate::commands::adapter!(@ty $k $pp $m $a)),*
-        ) $(-> $crate::commands::adapter!(@ret $pp $m $rt))? {
-            $crate::commands::adapter!(@fn $pp $name)($($crate::commands::adapter!(@val window $c)),*)
+        ) $(-> $crate::commands::adapter!(@out $r $pp $m $rt))? {
+            $crate::commands::adapter!(@note $r $name
+                $crate::commands::adapter!(@fn $pp $name)($($crate::commands::adapter!(@val window $c)),*))
         }
         $crate::commands::adapter!(@command $pp $name $m);
     };
@@ -189,6 +199,7 @@ pub(crate) use command_paths;
 /// Every command, sorted by name: the commands in the bindings, and each command's declaration.
 fn catalogue() -> (tauri_specta::Commands<tauri::Wry>, Vec<Command>) {
     let (commands, declarations) = command_paths!(@go []
+        desktop account;
         desktop android;
         desktop app;
         desktop caches;
@@ -272,16 +283,29 @@ mod tests {
         }
     }
 
-    /// The only command a window editing loose files gets beyond Restricted Mode's: a plugin's page
-    /// comes from its package, never from the folder of the file.
+    /// What a window editing loose files gets beyond Restricted Mode's without trusting a file: a
+    /// plugin's page comes from its package and the tools are the IDE's own, never from the folder of
+    /// the file; language servers run there only for a trusted one.
     #[test]
-    fn loose_files_allow_plugin_pages_only() {
-        let allowed: Vec<_> = super::declarations()
+    fn loose_files_allow_nothing_from_their_folder() {
+        let mut allowed: Vec<_> = super::declarations()
             .iter()
             .filter(|c| c.trust == super::TrustClass::OutsideProject)
             .map(|c| c.name)
             .collect();
-        assert_eq!(allowed, ["plugin_web_page"]);
+        allowed.sort_unstable();
+        assert_eq!(
+            allowed,
+            [
+                "lsp_message_request_answer",
+                "lsp_restart",
+                "lsp_stop",
+                "plugin_web_page",
+                "tools_catalog",
+                "tools_install",
+                "tools_list",
+            ]
+        );
     }
 
     /// `openidea-server --web` serves the desktop's shell commands itself: each must be one the

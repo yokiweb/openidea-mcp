@@ -79,7 +79,7 @@ fn every_new_kind_requires_api4_at_install() {
 async fn editor_ops_merge_the_fixture_format_selection_and_execute_owned_commands() {
     let _providers = crate::common::editor_providers_guard();
     let tmp = tempfile::tempdir().unwrap();
-    let root = dunce::canonicalize(tmp.path()).unwrap().join("project");
+    let root = ide_core::canonicalize(tmp.path()).unwrap().join("project");
     std::fs::create_dir(&root).unwrap();
     let host =
         Arc::new(Host::new(HostConfig { local_data_dir: tmp.path().join("local"), ..common::host_config(tmp.path()) }));
@@ -98,16 +98,36 @@ async fn editor_ops_merge_the_fixture_format_selection_and_execute_owned_command
     std::fs::write(&toml_path, "k = 1\n").unwrap();
     let toml_doc = ops::doc::doc_open(&host, "main", toml_path).await.unwrap();
     assert_eq!(
-        ops::lsp::lsp_completion(&host, "main", RequestId(89), toml_doc.id, Pos::default(), None)
-            .await
-            .unwrap_err()
-            .kind,
+        ops::lsp::lsp_completion(
+            &host,
+            "main",
+            RequestId(89),
+            toml_doc.id,
+            Pos::default(),
+            None,
+            ops::Channel::new(|_| {})
+        )
+        .await
+        .unwrap_err()
+        .kind,
         ide_core::error::ErrorKind::Unavailable
     );
     let sql_path = root.join("q.sql");
     std::fs::write(&sql_path, "SELECT 1;").unwrap();
     let sql_doc = ops::doc::doc_open(&host, "main", sql_path).await.unwrap();
-    assert!(ops::lsp::lsp_completion(&host, "main", RequestId(90), sql_doc.id, Pos::default(), None).await.is_ok());
+    assert!(
+        ops::lsp::lsp_completion(
+            &host,
+            "main",
+            RequestId(90),
+            sql_doc.id,
+            Pos::default(),
+            None,
+            ops::Channel::new(|_| {})
+        )
+        .await
+        .is_ok()
+    );
     assert_eq!(
         ops::lsp::lsp_signature_help(&host, "main", doc.id, Pos::default()).await.unwrap().unwrap().signatures[0]
             .parameters,
@@ -117,7 +137,7 @@ async fn editor_ops_merge_the_fixture_format_selection_and_execute_owned_command
     let links = ops::lsp::lsp_document_links(&host, "main", doc.id).await.unwrap();
     assert_eq!(links.len(), 2);
     assert_eq!(links[0].path.as_ref().unwrap().0, root.join("next.txt"));
-    let lenses = ops::lsp::lsp_code_lens(&host, "main", doc.id).await.unwrap();
+    let lenses = ops::lsp::lsp_code_lens(&host, "main", doc.id, true).await.unwrap();
     assert_eq!(lenses.len(), 1, "undeclared command was dropped");
     ops::lsp::lsp_execute_command(&host, "main", doc.id, lenses[0].command.clone().unwrap()).await.unwrap();
     assert_eq!(p.run_command(ID, "state", None, Invocation::default()).unwrap().as_deref(), Some("lens"));
@@ -248,6 +268,7 @@ fn formatting_uses_the_command_budget_while_editor_calls_can_expire() {
     assert_eq!(
         p.language_format(
             ID,
+            None,
             &doc,
             None,
             ide_plugin::language_features::FormatOptions { tab_size: 4, insert_spaces: true }
@@ -258,6 +279,10 @@ fn formatting_uses_the_command_budget_while_editor_calls_can_expire() {
     );
     assert!(p.language_signature_help(&doc, Pos::default()).is_none());
     assert!(p.info_of(ID).unwrap().stats.slow_calls > 0);
+    // Navigation the user waits for isn't dropped with them; the gutter markers' requests are.
+    assert!(!p.language_implementation(&doc, Pos::default()).is_empty());
+    assert!(!p.language_type_definition(&doc, Pos::default()).is_empty());
+    assert!(p.language_implementation_markers(&doc, Pos::default()).is_empty());
 }
 
 // Same TCP fake-server pattern as plugin_refactoring; the real Wasm export supplies the range.
@@ -332,9 +357,12 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     let path = root.join("injection.txt");
     std::fs::write(&path, "😀[[sql]] tail").unwrap();
     let doc = step("open", ops::doc::doc_open(host, "main", path.clone())).await.unwrap();
-    let items = step("completion", ops::lsp::lsp_completion(host, "main", RequestId(91), doc.id, Pos::new(0, 5), None))
-        .await
-        .unwrap();
+    let items = step(
+        "completion",
+        ops::lsp::lsp_completion(host, "main", RequestId(91), doc.id, Pos::new(0, 5), None, ops::Channel::new(|_| {})),
+    )
+    .await
+    .unwrap();
     let item = items.items.into_iter().find(|i| i.label == "embedded-server").unwrap();
     assert_eq!(
         step("completion resolve", ops::lsp::lsp_resolve_completion(host, "main", doc.id, item))
@@ -352,7 +380,7 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     let before = fake.requests.lock().iter().filter(|(m, _)| m == "textDocument/completion").count();
     step(
         "completion outside the injection",
-        ops::lsp::lsp_completion(host, "main", RequestId(92), doc.id, Pos::new(0, 2), None),
+        ops::lsp::lsp_completion(host, "main", RequestId(92), doc.id, Pos::new(0, 2), None, ops::Channel::new(|_| {})),
     )
     .await
     .unwrap();
@@ -397,7 +425,7 @@ async fn injected_lsp(host: &Host, plugins: &PluginHost, root: &Path, remote: &i
     .unwrap();
     step(
         "completion after the edit",
-        ops::lsp::lsp_completion(host, "main", RequestId(94), doc.id, Pos::new(0, 5), None),
+        ops::lsp::lsp_completion(host, "main", RequestId(94), doc.id, Pos::new(0, 5), None, ops::Channel::new(|_| {})),
     )
     .await
     .unwrap();
@@ -458,7 +486,7 @@ impl ide_host::plugins::PluginWorkspace for Nested {
 #[test]
 fn gutter_actions_see_the_editors_window_project() {
     let tmp = tempfile::tempdir().unwrap();
-    let outer = dunce::canonicalize(tmp.path()).unwrap().join("outer");
+    let outer = ide_core::canonicalize(tmp.path()).unwrap().join("outer");
     let inner = outer.join("inner");
     std::fs::create_dir_all(&inner).unwrap();
     let p = plugins(tmp.path());

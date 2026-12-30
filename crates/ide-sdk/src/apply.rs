@@ -330,11 +330,19 @@ pub fn maven_jdk(root: &Path, s: &Settings, release: Option<u32>) -> Option<crat
     }
 }
 
-/// Default environment shared by Maven sync, builds and run configurations.
+/// Default environment shared by Maven sync, builds and run configurations: the runner
+/// JRE as `JAVA_HOME`, and the settings' VM options as `MAVEN_OPTS` (or `MVND_OPTS` under
+/// the Maven Daemon, which reads no `MAVEN_OPTS`; a plain `mvn` ignores the extra variable).
 pub fn maven_build_env(root: &Path, s: &Settings, release: Option<u32>) -> std::collections::BTreeMap<String, String> {
-    maven_jdk(root, s, release)
+    let mut env = maven_jdk(root, s, release)
         .map(|jdk| std::collections::BTreeMap::from([("JAVA_HOME".into(), jdk.home.to_string_lossy().into_owned())]))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let vm = s.languages.java.maven.vm_options.trim();
+    if !vm.is_empty() {
+        env.insert("MAVEN_OPTS".into(), vm.to_owned());
+        env.insert("MVND_OPTS".into(), vm.to_owned());
+    }
+    env
 }
 
 /// `mvn` of the configured Maven home (`languages.java.maven.home`): the
@@ -354,6 +362,11 @@ pub fn maven_command(root: &Path, s: &Settings) -> Option<PathBuf> {
             None => tracing::warn!("Maven daemon is enabled but mvnd was not found; building with mvn"),
         }
     }
+    plain_maven(root, s)
+}
+
+/// [`maven_command`] without the Maven Daemon.
+fn plain_maven(root: &Path, s: &Settings) -> Option<PathBuf> {
     let Some(p) = setting_path(root, &s.languages.java.maven.home) else {
         if root.join("mvnw").is_file() || root.join("mvnw.cmd").is_file() {
             return None;
@@ -435,25 +448,59 @@ fn resolve_gradle_command(root: &Path, build_dir: &Path, s: &Settings, use_wrapp
     {
         return home.join("bin").join(name);
     }
-    let wrapper = build_dir.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
-    if use_wrapper && wrapper.is_file() {
-        // `gradlew` can't start without its jar, which `.gitignore`s with `*.jar` often leave
-        // out: run the distribution the wrapper already unpacked instead.
-        if build_dir.join("gradle/wrapper/gradle-wrapper.jar").is_file() {
-            return wrapper;
+    let wrapper_name = if cfg!(windows) { "gradlew.bat" } else { "gradlew" };
+    if use_wrapper {
+        // Walk from `build_dir` up to `root` so nested Gradle builds (e.g. `build-logic` or
+        // included builds without their own wrapper) reuse the enclosing project's wrapper
+        // instead of falling back to a bare `gradle(.bat)` that may not be on PATH.
+        let mut dir = Some(build_dir);
+        while let Some(cur) = dir {
+            let wrapper = cur.join(wrapper_name);
+            if wrapper.is_file() {
+                // `gradlew` can't start without its jar, which `.gitignore`s with `*.jar` often leave
+                // out: run the distribution the wrapper already unpacked instead.
+                if cur.join("gradle/wrapper/gradle-wrapper.jar").is_file() {
+                    return wrapper;
+                }
+                let home = setting_path(root, &g.user_home)
+                    .or_else(|| std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from))
+                    .or_else(|| Some(crate::home_dir()?.join(".gradle")));
+                if let Some(gradle) = home.and_then(|home| unpacked_wrapper_distribution(cur, &home)) {
+                    return gradle;
+                }
+                // Nothing to run instead: the wrapper's failure explains what is missing.
+                return wrapper;
+            }
+            if cur == root || !cur.starts_with(root) {
+                break;
+            }
+            dir = cur.parent();
         }
-        let home = setting_path(root, &g.user_home)
-            .or_else(|| std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from))
-            .or_else(|| Some(crate::home_dir()?.join(".gradle")));
-        if let Some(gradle) = home.and_then(|home| unpacked_wrapper_distribution(build_dir, &home)) {
-            return gradle;
-        }
-        // Nothing to run instead: the wrapper's failure explains what is missing.
-        return wrapper;
     }
     pinned::pinned_install(build_dir, Tool::Gradle)
         .map(|(home, _)| home.join("bin").join(name))
         .unwrap_or_else(|| name.into())
+}
+
+/// The launcher for a run configuration whose command names a Gradle wrapper that can't start:
+/// `*.jar` rules in `.gitignore` often leave `gradle-wrapper.jar` out of a repository. `None` keeps
+/// the configuration's own command line, so the wrapper runs or its error names the missing jar.
+fn launcher_for_jarless_wrapper(root: &Path, build_dir: &Path, command: &str, s: &Settings) -> Option<PathBuf> {
+    let path = Path::new(command);
+    if !is_wrapper(path.file_name().and_then(|n| n.to_str())) {
+        return None;
+    }
+    let wrapper = if path.is_absolute() { path.to_path_buf() } else { build_dir.join(path) };
+    if wrapper.parent().is_some_and(|dir| dir.join("gradle/wrapper/gradle-wrapper.jar").is_file()) {
+        return None;
+    }
+    // The wrapper policy's fallback; a wrapper again means it had nothing better to run.
+    let launcher = gradle_command(root, build_dir, s);
+    (!is_wrapper(launcher.file_name().and_then(|n| n.to_str()))).then_some(launcher)
+}
+
+fn is_wrapper(name: Option<&str>) -> bool {
+    matches!(name, Some("gradlew") | Some("gradlew.bat"))
 }
 
 /// `bin/gradle` of the distribution `gradle/wrapper/gradle-wrapper.properties` names, once the
@@ -558,7 +605,7 @@ fn gradle_distribution_version(build_dir: &Path, command: &str) -> Option<(u32, 
     }
     let path = Path::new(command);
     let path = if path.is_absolute() { path.to_path_buf() } else { crate::exec::which(command)? };
-    let path = dunce::canonicalize(path).ok()?;
+    let path = ide_core::canonicalize(path).ok()?;
     let home = path.parent()?.parent()?;
     for lib in [home.join("lib"), home.join("libexec/lib")] {
         let Ok(entries) = std::fs::read_dir(lib) else { continue };
@@ -752,6 +799,12 @@ fn maven_goal_prefix(config: &RunConfig) -> Option<usize> {
 /// Applies the current Maven settings at launch, including temporary configurations
 /// made before build-tool defaults stopped being stored in their command and arguments.
 pub fn prepare_maven_run(config: &mut RunConfig, root: &Path, s: &Settings) {
+    prepare_maven_run_in(config, root, None, s)
+}
+
+/// [`prepare_maven_run`] with the primary project and its settings: a workspace member that
+/// chooses no Maven runner JRE and no JDK of its own runs on the primary project's.
+pub fn prepare_maven_run_in(config: &mut RunConfig, root: &Path, fallback: Option<(&Path, &Settings)>, s: &Settings) {
     let mut detected = config.detected;
     if generated_maven_goal(config) {
         // The id records the user's original goals; only the settings prefix before them is derived.
@@ -800,23 +853,65 @@ pub fn prepare_maven_run(config: &mut RunConfig, root: &Path, s: &Settings) {
     }
     let original = config.detected;
     config.detected = detected;
-    apply_to_run_configs(std::slice::from_mut(config), root, s);
+    apply_to_run_configs_in(std::slice::from_mut(config), root, fallback.map(|(root, _)| root), s);
+    if let Some((fallback_root, fallback_settings)) = fallback
+        && config.kind == "maven"
+        && s.languages.java.maven.runner_jre.trim().is_empty()
+        && project_jdk(root, s).is_none()
+    {
+        let env = maven_build_env(fallback_root, fallback_settings, None);
+        apply_java_home(config, &env, java_home_is_derived(config));
+        for (key, value) in env {
+            config.env.entry(key).or_insert(value);
+        }
+    }
     config.detected = original;
 }
 
 /// The user `settings.xml` from settings, else the existing one `-s` in `.mvn/maven.config`
 /// names, as `mvn` reads it; `None` = Maven's default (`~/.m2/settings.xml`).
 fn maven_user_settings(root: &Path, m: &ide_core::settings::MavenSettings) -> Option<PathBuf> {
-    setting_path(root, &m.user_settings).or_else(|| ide_core::maven_config::MavenConfig::user_settings_in(root))
+    maven_user_settings_in(root, root, m)
 }
 
-/// The Maven local repository from settings: the configured one, else `<localRepository>` of
-/// the user `settings.xml` ([`maven_user_settings`]), else `~/.m2/repository` (Maven reads no
-/// other user settings then); `None` = Maven's default.
+/// [`maven_user_settings`] of the Maven project in `dir`, one of those of the project at `root`.
+fn maven_user_settings_in(root: &Path, dir: &Path, m: &ide_core::settings::MavenSettings) -> Option<PathBuf> {
+    setting_path(root, &m.user_settings).or_else(|| ide_core::maven_config::MavenConfig::user_settings_in(dir))
+}
+
+/// The local repository the Maven options of the project at `root` name
+/// ([`MavenConfig::local_repository_in`]). Gradle builds don't read them.
+///
+/// [`MavenConfig::local_repository_in`]: ide_core::maven_config::MavenConfig::local_repository_in
+pub fn project_maven_repository(root: &Path) -> Option<PathBuf> {
+    // `pom.xml` is the first of them.
+    let manifest = crate::libraries::JAVA_MANIFESTS.iter().find(|name| root.join(name).is_file());
+    if manifest.is_some_and(|name| *name != "pom.xml") {
+        return None;
+    }
+    maven_options_repository(root)
+}
+
+/// The local repository the options of a Maven run in `root` name.
+fn maven_options_repository(root: &Path) -> Option<PathBuf> {
+    let var = |name: &str| ide_core::process::host_var_os_in(root, name);
+    ide_core::maven_config::MavenConfig::local_repository_in(root, &crate::home_dir()?, var)
+}
+
+/// The Maven local repository: the one configured in Settings, else the one the project's Maven
+/// options name, else `<localRepository>` of the user `settings.xml` ([`maven_user_settings`]),
+/// else `~/.m2/repository` (Maven reads no other user settings then); `None` = Maven's default.
 pub fn maven_local_repository(root: &Path, s: &Settings) -> Option<PathBuf> {
+    maven_local_repository_in(root, root, s)
+}
+
+/// [`maven_local_repository`] of the Maven project in `dir`, one of those of the project at `root`.
+pub fn maven_local_repository_in(root: &Path, dir: &Path, s: &Settings) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
-    setting_path(root, &m.local_repository).or_else(|| {
-        let file = maven_user_settings(root, m)?;
+    // Another folder than `root` is known to be a Maven project's, also with a `pom-*.xml` beside a Gradle build.
+    let own = || if dir == root { project_maven_repository(root) } else { maven_options_repository(dir) };
+    setting_path(root, &m.local_repository).or_else(own).or_else(|| {
+        let file = maven_user_settings_in(root, dir, m)?;
         let home = crate::home_dir()?;
         Some(settings_local_repository(&file, &home).unwrap_or_else(|| home.join(".m2").join("repository")))
     })
@@ -840,11 +935,11 @@ pub(crate) fn default_maven_repository_in(home: &Path) -> Option<PathBuf> {
     Some(settings_local_repository(&m2.join("settings.xml"), home).unwrap_or_else(|| m2.join("repository")))
 }
 
-/// `<localRepository>` of a Maven `settings.xml`, with `${user.home}` expanded.
+/// Use the build model's expansion but don't pass unresolved placeholders to language servers.
 fn settings_local_repository(file: &Path, home: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let repo = crate::java::xml_value(&crate::lombok::strip_xml_comments(&text), "localRepository")?;
-    let repo = repo.replace("${user.home}", &home.to_string_lossy());
+    let repo = ide_core::maven_config::expand_local_repository(&repo, home);
     (!repo.is_empty() && !repo.contains("${")).then(|| PathBuf::from(repo))
 }
 
@@ -870,16 +965,17 @@ pub(crate) fn with_local_repository(settings_xml: &str, repo: &str) -> Option<St
     }
     let start = find_tag(&masked, "<settings", 0)?;
     let end = start + masked[start..].find('>')?;
-    if masked[..end].ends_with('/') {
-        return None;
+    if let Some(open) = masked[..end].strip_suffix('/') {
+        let open = settings_xml[..open.len()].trim_end();
+        return Some(format!("{open}>{element}</settings>{}", &settings_xml[end + 1..]));
     }
     Some(format!("{}{element}{}", &settings_xml[..=end], &settings_xml[end + 1..]))
 }
 
 /// The user settings m2e (the JDTLS Maven import) reads, as a file and its text: the user
-/// `settings.xml` ([`maven_user_settings`]), else `~/.m2/settings.xml`, with the configured local
-/// repository as its `<localRepository>`. m2e reads mirrors, servers and the local
-/// repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
+/// `settings.xml` ([`maven_user_settings`]), else `~/.m2/settings.xml`, with the local
+/// repository of Settings or the project's Maven options as its `<localRepository>`. m2e reads
+/// mirrors, servers and the local repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
 /// own `mvn` runs get the configured repository (#1739). The file is `None` when there is none.
 pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Option<PathBuf>, String) {
     let m = &s.languages.java.maven;
@@ -889,7 +985,7 @@ pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Opti
         .as_ref()
         .and_then(|f| std::fs::read_to_string(f).ok())
         .unwrap_or_else(|| "<settings>\n</settings>\n".into());
-    match setting_path(root, &m.local_repository) {
+    match setting_path(root, &m.local_repository).or_else(|| project_maven_repository(root)) {
         Some(repo) => {
             let merged = with_local_repository(&text, &repo.to_string_lossy());
             (file, merged.unwrap_or(text))
@@ -917,6 +1013,18 @@ pub fn maven_user_settings_for_m2e(root: &Path, s: &Settings) -> Option<PathBuf>
     maven_user_settings_for_m2e_in(root, s, &crate::home_dir().unwrap_or_default())
 }
 
+/// The user `settings.xml` java-analyzer should use for Maven imports. When the IDE overrides
+/// the local repository, use the derived settings file that preserves mirrors and credentials
+/// while pointing Maven at that repository; otherwise pass through the settings file selected
+/// by Settings or `.mvn/maven.config`.
+pub fn maven_user_settings_for_java_analyzer(root: &Path, s: &Settings) -> Option<PathBuf> {
+    if setting_path(root, &s.languages.java.maven.local_repository).is_some() {
+        maven_user_settings_for_m2e(root, s)
+    } else {
+        maven_user_settings(root, &s.languages.java.maven)
+    }
+}
+
 pub(crate) fn maven_user_settings_for_m2e_in(root: &Path, s: &Settings, home: &Path) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
     setting_path(root, &m.local_repository)?;
@@ -937,7 +1045,7 @@ pub fn maven_global_settings(root: &Path, s: &Settings) -> Option<PathBuf> {
         None if root.join("mvnw").is_file() || root.join("mvnw.cmd").is_file() => return None,
         None => crate::exec::which("mvn")?,
     };
-    let mvn = dunce::canonicalize(&mvn).unwrap_or(mvn);
+    let mvn = ide_core::canonicalize(&mvn).unwrap_or(mvn);
     let file = mvn.parent()?.parent()?.join("conf").join("settings.xml");
     file.is_file().then_some(file)
 }
@@ -982,7 +1090,8 @@ pub(crate) fn walk_up_to<T>(
     if server_root.starts_with(boundary) {
         return server_root.ancestors().take_while(|dir| dir.starts_with(boundary)).find_map(probe);
     }
-    if let (Ok(canon_boundary), Ok(canon_server)) = (dunce::canonicalize(boundary), dunce::canonicalize(server_root))
+    if let (Ok(canon_boundary), Ok(canon_server)) =
+        (ide_core::canonicalize(boundary), ide_core::canonicalize(server_root))
         && canon_server.starts_with(&canon_boundary)
     {
         return canon_server.ancestors().take_while(|dir| dir.starts_with(&canon_boundary)).find_map(probe);
@@ -1228,9 +1337,12 @@ pub(crate) fn merge_init_options(cfg: &mut LanguageServerConfig, layer: Value) {
     }
 }
 
-/// The settings section a Python type checker reads its analysis settings from:
-/// basedpyright uses its own section, Pyright the `python` one. `None` for servers
-/// that have no `analysis.extraPaths` (ty, pyrefly, Ruff, pylsp, …).
+/// The settings section basedpyright and Pyright read `analysis.extraPaths` from:
+/// basedpyright uses its own section, Pyright the `python` one. `None` for the other
+/// Python servers: ty and Pyrefly take extra roots on `PYTHONPATH` instead (see
+/// [`configure_python_extra_paths`]), Ruff does not use `PYTHONPATH` for import
+/// classification, and the Python-implemented servers (pylsp, jedi-language-server,
+/// djlsp) must not have project roots on their own `sys.path`.
 fn python_analysis_section(name: &str) -> Option<&'static str> {
     match name {
         "basedpyright" => Some("basedpyright"),
@@ -1239,19 +1351,65 @@ fn python_analysis_section(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Adds attached dependency roots to basedpyright/Pyright's `analysis.extraPaths`, so
-/// imports into projects configured in Project Structure › Dependencies resolve in the
-/// editor too — not just in the IDE's own index/navigation.
+/// `PYTHONPATH` for ty/Pyrefly: the usable `roots` first, in order, then `existing`
+/// (the server's configured or inherited `PYTHONPATH`), de-duplicated keeping the first
+/// occurrence. A root holding the platform path-list separator is skipped (on Windows
+/// `join_paths` quotes it instead of failing, and each consumer would have to strip the
+/// quotes), as is one that cannot be joined; one bad entry does not lose the rest.
+/// `None` when there are no usable roots, leaving the environment as it was.
+pub(crate) fn python_path_with_roots(roots: &[PathBuf], existing: Option<OsString>) -> Option<String> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let holds_separator = root.as_os_str().to_string_lossy().contains(separator);
+        if !holds_separator && std::env::join_paths([root]).is_ok() && !paths.contains(root) {
+            paths.push(root.clone());
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    if let Some(existing) = existing {
+        for path in std::env::split_paths(&existing) {
+            if !path.as_os_str().is_empty() && !paths.contains(&path) && std::env::join_paths([&path]).is_ok() {
+                paths.push(path);
+            }
+        }
+    }
+    let joined = std::env::join_paths(&paths).ok()?;
+    Some(joined.to_string_lossy().into_owned())
+}
+
+/// Gives attached dependency roots (Project Structure › Dependencies) and the folders
+/// added to the interpreter's paths to the Python type checkers, so imports into those
+/// projects resolve in the editor too — not just in the IDE's own index/navigation.
 ///
-/// Existing paths (from the user's `pyrightconfig.json` / `[tool.basedpyright]`, or a
-/// container run target) are kept first and de-duplicated: `merge` replaces arrays
-/// wholesale, so it cannot be used here. Paths are IPC-style (`/`-separated) to match
-/// the container snapshot's `extraPaths`.
+/// basedpyright and Pyright read `analysis.extraPaths`: existing paths (from the user's
+/// `pyrightconfig.json` / `[tool.basedpyright]`, or a container run target) are kept
+/// first and de-duplicated: `merge` replaces arrays wholesale, so it cannot be used
+/// here. Paths are IPC-style (`/`-separated) to match the container snapshot's
+/// `extraPaths`.
+///
+/// ty and Pyrefly read `PYTHONPATH` from their process environment instead: the roots
+/// go in front of the server's own `PYTHONPATH` in `cfg.env`, or the inherited one,
+/// de-duplicated. User-configured server environment is applied later by
+/// [`server_protocol_overrides`] and still wins. Ruff does not use `PYTHONPATH` for its
+/// import classification, and the Python-implemented servers (pylsp,
+/// jedi-language-server, djlsp) must not have project roots on their own `sys.path`,
+/// where they could shadow stdlib modules inside the server process; both are left
+/// untouched.
 pub fn configure_python_extra_paths(cfg: &mut LanguageServerConfig, roots: &[PathBuf]) {
-    let Some(section) = python_analysis_section(&cfg.name) else { return };
     if roots.is_empty() {
         return;
     }
+    if matches!(cfg.name.as_str(), "ty" | "pyrefly") {
+        let existing = cfg.env.get("PYTHONPATH").map(OsString::from).or_else(|| std::env::var_os("PYTHONPATH"));
+        if let Some(value) = python_path_with_roots(roots, existing) {
+            cfg.env.insert("PYTHONPATH".into(), value);
+        }
+        return;
+    }
+    let Some(section) = python_analysis_section(&cfg.name) else { return };
     let mut current =
         cfg.initialization_options.as_ref().and_then(|v| serde_json::to_value(v).ok()).unwrap_or_else(|| json!({}));
     let mut node = &mut current;
@@ -1387,6 +1545,15 @@ pub fn tool_command(root: &Path, s: &Settings, command: &str) -> Option<PathBuf>
     custom.or_else(|| flutter_sdk_tool(root, s, command))
 }
 
+/// The Ruff language server executable: Tools › Tools path, else the Ruff formatter page's path.
+fn ruff_server_command(root: &Path, s: &Settings) -> Option<PathBuf> {
+    if s.tool_path("ruff").is_some() {
+        tool_command(root, s, "ruff")
+    } else {
+        setting_path(root, &s.languages.ruff.path)
+    }
+}
+
 /// `flutter` / `dart` of the Flutter SDK in Settings › Languages & Frameworks › Flutter, else
 /// `None` (the search path). Dart is the SDK's own (`bin/cache/dart-sdk`), else its `bin/dart`
 /// wrapper, which downloads it on first use.
@@ -1455,6 +1622,23 @@ pub fn configure_java_analyzer_libraries(cfg: &mut LanguageServerConfig, root: &
     }
 }
 
+/// Has java-analyzer not look for projects in `folders` (absolute), besides those its own options
+/// name. An empty list is sent too: leaving it out would keep the previous one.
+pub fn configure_java_analyzer_exclusions(cfg: &mut LanguageServerConfig, folders: Vec<PathBuf>) {
+    const KEY: &str = "excludedFolders";
+    if cfg.name != "java-analyzer" || cfg.settings.as_ref().is_some_and(|s| !s.is_object()) {
+        return;
+    }
+    let own = cfg.settings.as_ref().and_then(|s| s.get(KEY)).cloned().or_else(|| {
+        let options = serde_json::to_value(cfg.initialization_options.as_ref()?).ok()?;
+        options.get(KEY).cloned()
+    });
+    let mut all = own.and_then(|own| own.as_array().cloned()).unwrap_or_default();
+    all.extend(folders.into_iter().map(|folder| json!(folder)));
+    let settings = cfg.settings.get_or_insert_with(|| json!({}));
+    settings[KEY] = Value::Array(all);
+}
+
 /// Folders below `root` with a Maven or Gradle build file. java-analyzer gives a library only to
 /// the module a request names (a parent's submodules don't inherit it), so each one is named.
 fn build_module_dirs(root: &Path) -> Vec<PathBuf> {
@@ -1494,7 +1678,12 @@ pub fn configure_server_with_trust(
     let trusted = trust.is_trusted();
     let ts_root = trust.ts_root(root);
     let mut path_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(custom) = tool_command(root, s, &cfg.command) {
+    let custom = if cfg.name == "ruff" && cfg.command == "ruff" {
+        ruff_server_command(root, s)
+    } else {
+        tool_command(root, s, &cfg.command)
+    };
+    if let Some(custom) = custom {
         // An executable chosen from a Node.js installation (`~/.nvm/versions/node/v26/bin/tsc`,
         // its `npx`) runs on that Node: its `#!/usr/bin/env node` finds the `node` beside it.
         if let Some(bin) = custom.parent().filter(|bin| bin.join(exe("node")).is_file()) {
@@ -1532,6 +1721,12 @@ pub fn configure_server_with_trust(
             if let Some(venv) = venv_of(&python) {
                 cfg.env.insert("VIRTUAL_ENV".into(), venv.to_string_lossy().into_owned());
                 path_dirs.push(venv.join(bin_dir()));
+            } else if let Some(prefix) = conda_env_prefix(&python) {
+                // Conda and Pixi environments have no `pyvenv.cfg`: give the server what
+                // `conda activate` sets for Run/Debug, with the environment's folders first on PATH.
+                cfg.env.insert("CONDA_PREFIX".into(), prefix.to_string_lossy().into_owned());
+                cfg.env.insert("CONDA_DEFAULT_ENV".into(), ide_run::python_path::conda_env_name(&prefix));
+                path_dirs.splice(0..0, ide_run::python_path::conda_dirs(&prefix, cfg!(windows)));
             }
         }
     }
@@ -1607,6 +1802,9 @@ pub fn configure_server_with_trust(
         if !layer.is_empty() {
             merge_init_options(cfg, Value::Object(layer));
         }
+        if let Some(features) = crate::cargo_features::analysis_options(root, server_root, s) {
+            merge_init_options(cfg, features);
+        }
         if let Some((bin, toolchain)) = rust_bin(root, s) {
             path_dirs.push(bin);
             if let Some(t) = toolchain {
@@ -1648,6 +1846,25 @@ pub fn configure_server_with_trust(
         if let Some(gopath) = setting_path(root, &s.languages.go.gopath) {
             cfg.env.insert("GOPATH".into(), gopath.to_string_lossy().into_owned());
         }
+    }
+
+    // `gleam lsp` runs on the Gleam the project pins for mise / asdf, as `gleam` in the
+    // project's terminal does; an explicit executable still wins. A `path:` pin can name any
+    // folder, so an untrusted project keeps the `gleam` on `PATH`.
+    if name == "gleam"
+        && trusted
+        && let Some(dir) = pinned::pinned_gleam_dir(server_root)
+    {
+        path_dirs.push(dir);
+    }
+
+    // These import the build by running `mvn` and `gradle` from `PATH` when the project has no
+    // wrapper: give them the ones the IDE's own builds use. java-analyzer uses the same Maven
+    // lookup when it needs to fetch a dependency during import.
+    if trusted && ["java-analyzer", "kotlin-lsp", "kotlin-language-server", "metals"].contains(&name) {
+        let gradle = resolve_gradle_command(root, server_root, s, false);
+        let tools = [plain_maven(root, s), Some(gradle).filter(|p| p.is_file())];
+        path_dirs.extend(tools.iter().flatten().filter_map(|tool| tool.parent()).map(Path::to_path_buf));
     }
 
     if name == "jdtls" {
@@ -2057,9 +2274,20 @@ pub fn server_command_paths<'a>(
     servers
         .into_iter()
         .filter_map(|server| {
-            let command = s.language_servers.get(&server.name)?.command.trim();
-            let path = command.contains(['/', '\\']).then(|| setting_path(root, command))??;
-            Some((server.command.clone(), path))
+            let configured = s.language_servers.get(&server.name).map_or("", |ls| ls.command.trim());
+            if configured.contains(['/', '\\']) {
+                let path = setting_path(root, configured)?;
+                return Some((server.command.clone(), path));
+            }
+            // The Ruff server follows the Ruff formatter page's path when Tools › Tools leaves it empty.
+            if server.name == "ruff"
+                && (configured.is_empty() || configured == server.command)
+                && s.tool_path("ruff").is_none()
+                && let Some(path) = setting_path(root, &s.languages.ruff.path)
+            {
+                return Some((server.command.clone(), path));
+            }
+            None
         })
         .collect()
 }
@@ -2389,7 +2617,8 @@ pub fn apply_build_tool_env(c: &mut RunConfig, root: &Path, s: &Settings) {
 /// Points run configurations at the selected toolchains: Python configs use the
 /// project interpreter, npm scripts the chosen package manager and Node.js,
 /// cargo / go configs the selected toolchain, Maven / Gradle their runner JDK
-/// (and Maven the configured home and options).
+/// (and Maven the configured home and options), Gleam configs the pinned Gleam, Erlang
+/// and rebar3.
 pub fn apply_to_run_configs(configs: &mut [RunConfig], root: &Path, s: &Settings) {
     apply_to_run_configs_in(configs, root, None, s)
 }
@@ -2443,6 +2672,11 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                     "node" => node_dir(root, s),
                     "go" if non_empty(&s.languages.go.goroot).is_none() => goroot(near, s).or_else(|| goroot(root, s)),
                     "go" => goroot(root, s),
+                    "gleam" => pinned::pinned_gleam_dir(near),
+                    "erlang" => pinned::pinned_install(near, Tool::Erlang)
+                        .and_then(|(dir, _)| pinned::erlang_dir_in_install(&dir)),
+                    "rebar3" => pinned::pinned_install(near, Tool::Rebar3)
+                        .and_then(|(dir, _)| pinned::rebar3_dir_in_install(&dir)),
                     _ => setting_path(root, &s.languages.ruby.interpreter).or_else(|| ruby_interpreter(near, s)),
                 }
             })
@@ -2559,6 +2793,8 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                 let build_dir = c.cwd.as_ref().map(|p| root.join(p.as_ref())).unwrap_or_else(|| root.to_path_buf());
                 if matches!(c.command.as_str(), "gradle" | "gradle.bat") {
                     c.command = resolve_gradle_command(root, &build_dir, s, false).to_string_lossy().into_owned();
+                } else if let Some(launcher) = launcher_for_jarless_wrapper(root, &build_dir, &c.command, s) {
+                    c.command = launcher.to_string_lossy().into_owned();
                 }
                 let env = gradle_build_env(root, &build_dir, &c.command, s, None);
                 apply_java_home(c, &env, java_home_is_derived(c));
@@ -2586,6 +2822,8 @@ pub fn apply_to_run_configs_in(configs: &mut [RunConfig], root: &Path, fallback:
                     path_dirs.push(bin);
                 }
             }
+            // `gleam` itself, and the `erl` and `rebar3` it starts.
+            "gleam" => path_dirs.extend(["gleam", "erlang", "rebar3"].into_iter().filter_map(|t| toolchain(t, &owner))),
             // JAR Application's default JRE is the project JDK; a chosen JRE is an absolute `java`.
             "jar-application" => {
                 if let Some(jdk) = &jdk
@@ -2721,8 +2959,10 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Command typed into a new terminal to activate the project virtualenv
+/// Command run in a new terminal to activate the project virtualenv
 /// (Tools › Terminal › "Activate virtualenv"). `shell` must be the resolved PTY shell.
+/// An IDE started from a shell with that environment active passes its variables on, but not the
+/// prompt and functions, and a login shell or a profile may reset `PATH`: activate there too.
 pub fn terminal_activation(root: &Path, s: &Settings, shell: &str) -> Option<String> {
     if !s.languages.python.activate_virtualenv {
         return None;
@@ -2738,9 +2978,6 @@ pub fn terminal_activation(root: &Path, s: &Settings, shell: &str) -> Option<Str
             crate::discover::conda_exe(),
         );
     };
-    if std::env::var_os("VIRTUAL_ENV").is_some_and(|v| Path::new(&v) == venv) {
-        return None;
-    }
     let script = |file: &str| venv.join(bin_dir()).join(file);
     let line = match name.as_str() {
         "fish" => format!("source {}", sh_quote(&script("activate.fish").to_string_lossy())),
@@ -2776,9 +3013,6 @@ pub fn conda_env_prefix(python: &Path) -> Option<PathBuf> {
 /// `CONDA_EXE` or the `conda` on PATH). `name` is the shell's lowercased file stem.
 fn conda_activation(python: &Path, name: &str, conda_exe: Option<PathBuf>, on_path: Option<PathBuf>) -> Option<String> {
     let env = crate::discover::conda_env_home(python).filter(|env| env.join("conda-meta").is_dir())?;
-    if std::env::var_os("CONDA_PREFIX").is_some_and(|p| Path::new(&p) == env) {
-        return None;
-    }
     let is_base = |dir: &Path| dir.join("condabin").is_dir();
     // `<base>/bin/conda`, `<base>/condabin/conda[.bat]`, `<base>\Scripts\conda.exe`.
     let base_of = |exe: PathBuf| exe.parent()?.parent().map(Path::to_path_buf).filter(|b| is_base(b));
@@ -3418,7 +3652,11 @@ mod maven_linkage_tests {
         std::fs::write(&settings, "<settings><localRepository>${user.home}/m2repo</localRepository></settings>")
             .unwrap();
         assert_eq!(default_maven_repository_in(home), Some(home.join("m2repo")));
-        std::fs::write(&settings, "<settings><localRepository>${env.REPO}</localRepository></settings>").unwrap();
+        std::fs::write(
+            &settings,
+            "<settings><localRepository>${env.OPENIDEA_TEST_UNSET_MAVEN_REPOSITORY}</localRepository></settings>",
+        )
+        .unwrap();
         assert_eq!(default_maven_repository_in(home), Some(home.join(".m2/repository")));
     }
 
@@ -3440,6 +3678,37 @@ mod maven_linkage_tests {
         let mut other = custom_server("kotlin", &LanguageServerSettings::default());
         configure_maven_sources(&mut other, &settings);
         assert_eq!(other.settings, None);
+    }
+
+    #[test]
+    fn maven_vm_options_reach_both_maven_and_the_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, mut s) = (tmp.path(), Settings::default());
+        // Empty keeps the environment's own MAVEN_OPTS: the variables stay unset.
+        assert!(maven_build_env(root, &s, None).keys().all(|k| k != "MAVEN_OPTS" && k != "MVND_OPTS"));
+        s.languages.java.maven.vm_options = "  -Xmx2g -Dfile.encoding=UTF-8  ".into();
+        let env = maven_build_env(root, &s, None);
+        // mvnd reads MVND_OPTS instead of MAVEN_OPTS; a plain mvn ignores the extra variable.
+        assert_eq!(env["MAVEN_OPTS"], "-Xmx2g -Dfile.encoding=UTF-8");
+        assert_eq!(env["MVND_OPTS"], "-Xmx2g -Dfile.encoding=UTF-8");
+        // A run configuration's own MAVEN_OPTS wins over the settings default.
+        let mut config = RunConfig {
+            id: "maven:goal:x".into(),
+            name: "x".into(),
+            kind: "maven".into(),
+            command: "mvn".into(),
+            args: vec!["compile".into()],
+            cwd: None,
+            env: std::collections::BTreeMap::from([("MAVEN_OPTS".into(), "-Xmx512m".into())]),
+            detected: true,
+            is_test: false,
+            debug_adapter: None,
+            allow_parallel: false,
+            extras: Default::default(),
+        };
+        apply_maven_env(&mut config, root, &s);
+        assert_eq!(config.env["MAVEN_OPTS"], "-Xmx512m");
+        assert_eq!(config.env["MVND_OPTS"], "-Xmx2g -Dfile.encoding=UTF-8");
     }
 
     #[test]
@@ -3527,11 +3796,14 @@ mod maven_linkage_tests {
         let mut settings = Settings::default();
         settings.languages.java.jdk = home("project", 11);
         settings.languages.java.jdtls_jdk = home("server", 25);
+        // Tests running next to this one can rescan the installed JDKs.
+        let before = crate::java::installed_jdks();
         let jdks = jdbc_jdks(root, &settings, &root.join("data"));
+        let after = crate::java::installed_jdks();
         let name = |i: usize| jdks[i].home.file_name().unwrap().to_string_lossy().into_owned();
         // The project's 11 stays first in the list; the bridge's minimum of 17 passes over it.
         assert_eq!((name(0), name(1)), ("project".into(), "server".into()));
-        assert!(jdks.len() >= 2 + crate::java::installed_jdks().len());
+        assert!(before.iter().filter(|jdk| after.contains(jdk)).all(|jdk| jdks[2..].contains(jdk)));
         assert_eq!(crate::java::java_runtime(&jdks, 17), Some(&jdks[1]));
     }
 
