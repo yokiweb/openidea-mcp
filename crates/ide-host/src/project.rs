@@ -6640,14 +6640,8 @@ mod internal_exclude_tests {
         let (ok, _, tsdk) = configure_vtsls(&ext_trusted_local, None);
         assert!(ok);
         assert_eq!(
-            tsdk.as_deref(),
-            Some(
-                ide_core::canonicalize(&ext_trusted_local)
-                    .unwrap()
-                    .join("node_modules/typescript/lib")
-                    .to_string_lossy()
-                    .as_ref()
-            )
+            tsdk.as_deref().map(std::path::Path::new),
+            Some(ide_core::canonicalize(&ext_trusted_local).unwrap().join("node_modules/typescript/lib").as_path())
         );
 
         // Trusted external root without TypeScript does NOT bleed into window_root's node_modules.

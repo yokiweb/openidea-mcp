@@ -73,16 +73,17 @@ async fn resolve_java_command(host: &Host, window: &str, config: &RunConfig) -> 
     let request = ide_core::RequestId::next();
     let info =
         // 上游 v0.1.41 把 `build: bool` 换成 BuildPolicy；默认策略等价原来的 build=true。
+        // v0.1.64 签名去掉 `debug`、末位新增 `gradle`（程序由 Gradle 运行时为 true）。
         crate::ops::java::java_resolve_launch(
             host,
             window,
             std::path::PathBuf::from(module),
             test,
-            // MCP 启动的是普通服务，不走 java-debug 的调试构建路径。
-            false,
             ide_run::BuildPolicy::default(),
             request,
             config.kind == "spring-boot" && !test && config.args.iter().any(|a| a == "${classpath}"),
+            // MCP start_service 直接起进程，不走 "Build and run using: Gradle" 的委托路径。
+            false,
             // 构建事件不流式回传 MCP 客户端；此处只需要解析出的 classpath。
             crate::ops::Channel::new(|_| {}),
         )

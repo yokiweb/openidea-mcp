@@ -134,7 +134,6 @@ function lineLinks(line: ConsoleLine) {
   parsed.set(line, result);
   return result;
 }
-}
 
 const Line = memo(
   function Line({
@@ -192,51 +191,88 @@ const Line = memo(
     };
     // A blank line is an empty row: its height comes from CSS, never from a character in the text.
     if (segments.length === 0) return null;
+    // 同一条链接跨样式边界时 segmentLine 会切出多段，各段渲染独立 <a> 会产生
+    // 重复的 title/hover 目标（getByTitle 命中多个）。把连续同链接且无 find 标记的
+    // 段合并为一个 <a>，内部用带各自样式的 <span> 保留着色；非链接段保持原样。
+    const runs: { link: (typeof segments)[number]["link"]; segs: typeof segments }[] = [];
+    for (const seg of segments) {
+      const last = runs[runs.length - 1];
+      const mergeable = last && last.link && last.link === seg.link && !seg.mark;
+      if (mergeable) last.segs.push(seg);
+      else runs.push({ link: seg.link, segs: [seg] });
+    }
     return (
       <>
-        {segments.map((seg, i) => {
-          const base = seg.link?.kind === "plugin" && seg.link.style ? { ...seg.style, ...seg.link.style } : seg.style;
-          // A match keeps the span's colours but takes the search background (as IDEA does).
+        {runs.map((run, runIndex) => {
+          const first = run.segs[0]!;
+          if (run.link) {
+            const seg = first;
+            const spanBase =
+              run.link.kind === "plugin" && run.link.style ? { ...seg.style, ...run.link.style } : seg.style;
+            // A match keeps the span's colours but takes the search background (as IDEA does).
+            const marked = seg.mark ? { "data-find-match": "", "data-find-current": seg.current ? "" : undefined } : {};
+            const style = seg.mark
+              ? {
+                  ...spanStyle(spanBase),
+                  backgroundColor: seg.current ? CURRENT_MARK_COLOR : MARK_COLOR,
+                  color: "var(--fg-search-match)",
+                }
+              : run.link.kind === "file" && run.link.target === frame
+                ? {
+                    ...spanStyle(spanBase),
+                    color: library ? "var(--fg-muted)" : "var(--link)",
+                    textDecorationColor: "currentColor",
+                  }
+                : spanStyle(spanBase);
+            // 多段合并时内部 span 各自带样式；单段时直接放文本，DOM 与原来一致。
+            return (
+              <a
+                // oxlint-disable-next-line react/no-array-index-key -- runs repeat; position in an immutable line is stable
+                key={runIndex}
+                href={run.link.kind === "url" ? run.link.url : undefined}
+                title={run.link.kind === "plugin" ? (run.link.tooltip ?? undefined) : undefined}
+                className={clsx(styles.link, run.link.start === currentLink && styles.currentLink)}
+                style={style}
+                onClick={(e) => activate(e, run.link!)}
+                role="link"
+                tabIndex={-1}
+                {...hover}
+                {...marked}
+              >
+                {run.segs.length === 1
+                  ? first.text
+                  : run.segs.map((seg, i) => {
+                      const inner =
+                        run.link!.kind === "plugin" && run.link!.style
+                          ? { ...seg.style, ...run.link!.style }
+                          : seg.style;
+                      return (
+                        // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
+                        <span key={i} style={spanStyle(inner)}>
+                          {seg.text}
+                        </span>
+                      );
+                    })}
+              </a>
+            );
+          }
+          const seg = first;
           const style = seg.mark
             ? {
-                ...spanStyle(base),
+                ...spanStyle(seg.style),
                 backgroundColor: seg.current ? CURRENT_MARK_COLOR : MARK_COLOR,
                 color: "var(--fg-search-match)",
               }
-            : spanStyle(base);
+            : spanStyle(seg.style);
           const marked = seg.mark ? { "data-find-match": "", "data-find-current": seg.current ? "" : undefined } : {};
-          return seg.link ? (
-            <a
-              // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
-              key={i}
-              href={seg.link.kind === "url" ? seg.link.url : undefined}
-              title={seg.link.kind === "plugin" ? (seg.link.tooltip ?? undefined) : undefined}
-              className={clsx(styles.link, seg.link.start === currentLink && styles.currentLink)}
-              style={
-                seg.link.kind === "file" && seg.link.target === frame && !seg.mark
-                  ? {
-                      ...style,
-                      color: library ? "var(--fg-muted)" : "var(--link)",
-                      textDecorationColor: "currentColor",
-                    }
-                  : style
-              }
-              onClick={(e) => activate(e, seg.link!)}
-              role="link"
-              tabIndex={-1}
-              {...hover}
-              {...marked}
-            >
-              {seg.text}
-            </a>
-          ) : seg.mark ? (
-            // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
-            <mark key={i} className={styles.match} style={style} {...hover} {...marked}>
+          return seg.mark ? (
+            // oxlint-disable-next-line react/no-array-index-key -- runs repeat; position in an immutable line is stable
+            <mark key={runIndex} className={styles.match} style={style} {...hover} {...marked}>
               {seg.text}
             </mark>
           ) : (
-            // oxlint-disable-next-line react/no-array-index-key -- segments repeat; position in an immutable line is stable
-            <span key={i} style={style} {...hover}>
+            // oxlint-disable-next-line react/no-array-index-key -- runs repeat; position in an immutable line is stable
+            <span key={runIndex} style={style} {...hover}>
               {seg.text}
             </span>
           );

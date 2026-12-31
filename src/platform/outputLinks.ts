@@ -286,7 +286,7 @@ function trimUrl(url: string): string {
 }
 
 /** Merges sorted non-overlapping `added` links into sorted non-overlapping `existing` links. */
-export function mergeLinks<T extends OutputLink>(existing: T[], added: T[]): T[] {
+export function mergeLinks<T extends { start: number; end: number }>(existing: T[], added: T[]): T[] {
   if (added.length === 0) return existing;
   if (existing.length === 0) return added;
   const out: T[] = [];
